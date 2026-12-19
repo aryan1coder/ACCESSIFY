@@ -1,0 +1,73 @@
+export type PageId =
+  | 'landing'
+  | 'dashboard'
+  | 'image'
+  | 'reader'
+  | 'captions'
+  | 'assistant'
+  | 'settings';
+
+export type ThemeMode = 'light' | 'dark' | 'high-contrast';
+export type FontScale = 'normal' | 'large' | 'xl';
+
+export interface AccessibilityPreferences {
+  theme: ThemeMode;
+  fontScale: FontScale;
+  dyslexiaFont: boolean;
+  reducedMotion: boolean;
+  enhancedFocus: boolean;
+  defaultSpeechRate: number;
+}
+
+export type ToolKey = 'image' | 'reader' | 'captions' | 'assistant';
+
+export interface ActivityEntry {
+  id: string;
+  tool: ToolKey;
+  title: string;
+  timestamp: string;
+}
+
+export interface UsageCounts {
+  image: number;
+  reader: number;
+  captions: number;
+  assistant: number;
+}
+
+export interface ImageAnalysisResult {
+  shortDescription: string;
+  detailedDescription: string;
+  objects: string[];
+  surroundings: string;
+  extractedText: string;
+  visualContext: string;
+  altText: string;
+}
+
+export interface ActiveImageContext {
+  fileName: string;
+  mimeType: string;
+  base64: string;
+  previewUrl: string;
+  analysis?: ImageAnalysisResult | null;
+}
+
+export interface ActiveDocumentContext {
+  title: string;
+  text: string;
+  sourceType: 'paste' | 'txt' | 'md' | 'pdf';
+}
+
+export interface AssistantMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  timestamp: string;
+}
+
+export interface ToastNotice {
+  id: string;
+  message: string;
+  tone: 'info' | 'success' | 'error';
+}

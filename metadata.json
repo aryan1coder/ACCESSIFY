@@ -1,0 +1,6 @@
+{
+  "name": "ACCESSIFY",
+  "description": "Making Digital Experiences Accessible to Everyone — AI image descriptions, smart document reading, live captions, and a plain-language accessibility assistant.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
