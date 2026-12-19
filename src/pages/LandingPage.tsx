@@ -422,7 +422,7 @@ export function LandingPage({onNavigate}: LandingPageProps) {
 
             <div className="lg:col-span-6">
               <div className="hc-border p-0 overflow-hidden rounded-[24px] border border-[var(--border)] bg-[var(--surface-subtle)] shadow-[0_20px_48px_-24px_rgba(17,24,39,0.22)]">
-                <div className="aspect-[16/10] w-full">
+                <div className="aspect-[16/9] w-full">
                   {heroError ? (
                     <div className="flex h-full w-full flex-col items-center justify-center p-8 text-center">
                       <Eye className="h-10 w-10 text-[var(--accent)]" aria-hidden="true" />
@@ -437,7 +437,7 @@ export function LandingPage({onNavigate}: LandingPageProps) {
                   ) : (
                     <img
                       src={HERO_IMAGE}
-                      alt="A blind woman wearing headphones smiles while working independently at a bright oak desk with a laptop and braille display beside sunlit library windows."
+                      alt="Split-screen illustration showing accessibility barriers without assistive tools on the left and empowerment with ACCESSIFY live audio, tactile navigation, and real-time captions on the right."
                       referrerPolicy="no-referrer"
                       onError={() => setHeroError(true)}
                       className="h-full w-full object-cover"

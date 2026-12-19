@@ -1,3 +1,4 @@
+import {useState} from 'react';
 import {
   ArrowRight,
   ArrowUpRight,
@@ -12,9 +13,8 @@ import {
   Trash2,
 } from 'lucide-react';
 import {ToggleSwitch} from '../components/GlassUI';
-import {InstallPrompt} from '../components/InstallPrompt';
 import {WorkspaceLayout} from '../components/WorkspaceLayout';
-import {TOOL_META} from '../constants';
+import {HERO_IMAGE, TOOL_META} from '../constants';
 import {useAccessibility} from '../context/AccessibilityContext';
 import type {FontScale, PageId, ToolKey} from '../types';
 import {formatRelativeTime} from '../utils/fileHelpers';
@@ -41,6 +41,8 @@ export function DashboardPage({onNavigate}: DashboardPageProps) {
     activeDocumentContext,
     notify,
   } = useAccessibility();
+
+  const [heroError, setHeroError] = useState(false);
 
   const totalActions =
     usageCounts.image + usageCounts.reader + usageCounts.captions + usageCounts.assistant;
@@ -69,7 +71,22 @@ export function DashboardPage({onNavigate}: DashboardPageProps) {
         </button>
       }
     >
-      <InstallPrompt />
+      {/* Dashboard Visual Banner */}
+      {!heroError && (
+        <section
+          aria-label="ACCESSIFY overview illustration"
+          className="hc-border overflow-hidden rounded-[24px] border border-[var(--border)] bg-[var(--surface-subtle)]"
+        >
+          <div className="aspect-[16/9] max-h-[340px] w-full">
+            <img
+              src={HERO_IMAGE}
+              alt="Split-screen illustration showing accessibility barriers without assistive tools on the left and empowerment with ACCESSIFY live audio, tactile navigation, and real-time captions on the right."
+              onError={() => setHeroError(true)}
+              className="h-full w-full object-cover"
+            />
+          </div>
+        </section>
+      )}
 
       {/* Active Session Context — prominent banner only when media/document is loaded */}
       {hasContext ? (

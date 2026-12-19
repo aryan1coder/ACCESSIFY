@@ -1,6 +1,6 @@
 import type {PageId, ToolKey} from './types';
 
-export const HERO_IMAGE = '/src/assets/images/hero_accessible_workspace_1797656677633.jpg';
+export const HERO_IMAGE = '/assets/aistudio/Gemini_Generated_Image_2b20d1a9.png';
 
 export const SAMPLE_IMAGES = [
   {
