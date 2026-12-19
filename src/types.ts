@@ -42,6 +42,7 @@ export interface ImageAnalysisResult {
   surroundings: string;
   extractedText: string;
   visualContext: string;
+  accessibilityObservations?: string;
   altText: string;
 }
 

@@ -123,7 +123,8 @@ const IMAGE_ANALYSIS_SCHEMA = {
     objects: {
       type: 'array',
       items: {type: 'string'},
-      description: 'Distinct objects, people, signs, or UI elements visible in the image (up to 10 concise items).',
+      description:
+        'Distinct objects, people, signs, or UI elements visible in the image with approximate positions (e.g., "Wooden chair (foreground left)", "Exit sign (top center)"), up to 10 concise items.',
     },
     surroundings: {
       type: 'string',
@@ -137,7 +138,12 @@ const IMAGE_ANALYSIS_SCHEMA = {
     visualContext: {
       type: 'string',
       description:
-        'Why this visual matters practically for a blind or low-vision user (for example: safety cues, departure timing, dosage instructions, chart takeaway, or action needed).',
+        'Clear, concise practical guidance based strictly on what is visible (for example: safety cues, departure timing, dosage instructions, chart takeaway, or action needed).',
+    },
+    accessibilityObservations: {
+      type: 'string',
+      description:
+        'Potential obstacles, steps, narrow paths, glare, low lighting, or accessibility-relevant observations based strictly on what is visible. State clearly if no obvious obstacles are visible.',
     },
     altText: {
       type: 'string',
@@ -151,6 +157,7 @@ const IMAGE_ANALYSIS_SCHEMA = {
     'surroundings',
     'extractedText',
     'visualContext',
+    'accessibilityObservations',
     'altText',
   ],
 };
@@ -172,7 +179,7 @@ async function startServer() {
       return;
     }
 
-    const {imageBase64, mimeType, fileName} = req.body ?? {};
+    const {imageBase64, mimeType, fileName, source} = req.body ?? {};
     if (typeof imageBase64 !== 'string' || imageBase64.trim().length === 0) {
       res.status(400).json({error: 'Please provide an image file to analyze.'});
       return;
@@ -198,14 +205,15 @@ async function startServer() {
 
     try {
       const safeName = typeof fileName === 'string' ? fileName.slice(0, 120) : 'uploaded image';
+      const isCamera = source === 'camera';
       const interaction = await withRetry(() =>
         ai.interactions.create({
           model: MODEL_NAME,
           system_instruction:
             'You are an accessibility vision specialist helping blind and low-vision users understand images independently. ' +
-            'Describe objectively and clearly without speculating about identities or sensitive traits. ' +
+            'Describe strictly and honestly based ONLY on what is actually visible in the frame. Never invent objects, people, text, or environmental details. ' +
             'Transcribe every clearly legible word or number on signs, labels, screens, or documents in extractedText. ' +
-            'Prioritize spatial orientation (left, right, foreground, background, top, bottom) and practical context.',
+            'Prioritize spatial orientation (left, right, center, foreground, background, top, bottom), approximate object positions, and potential obstacles or accessibility observations.',
           input: [
             {
               type: 'image',
@@ -214,7 +222,9 @@ async function startServer() {
             },
             {
               type: 'text',
-              text: `Analyze this image (${safeName}) for someone using a screen reader. Provide a short description, detailed description, key objects, surroundings, exact extracted text, practical visual context, and concise WCAG alt text.`,
+              text: isCamera
+                ? `Analyze this captured live camera frame (${safeName}) for a blind or low-vision user. Provide a short summary, detailed visual description, important objects with approximate positions, surroundings, exact visible text via OCR, potential obstacles or accessibility-relevant observations, concise guidance based only on what is visible, and WCAG alt text.`
+                : `Analyze this image (${safeName}) for someone using a screen reader. Provide a short description, detailed description, key objects with approximate positions, surroundings, exact extracted text, accessibility observations, practical visual context, and concise WCAG alt text.`,
             },
           ],
           response_format: {
@@ -241,6 +251,7 @@ async function startServer() {
         surroundings: String(parsed.surroundings || ''),
         extractedText: String(parsed.extractedText || ''),
         visualContext: String(parsed.visualContext || ''),
+        accessibilityObservations: String(parsed.accessibilityObservations || ''),
         altText: String(parsed.altText || ''),
       });
     } catch (err) {
