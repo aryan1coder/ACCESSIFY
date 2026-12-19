@@ -1,0 +1,19 @@
+{
+  "name": "ACCESSIFY",
+  "short_name": "ACCESSIFY",
+  "description": "AI-powered accessibility workspace with Vision Assistant, Hands-Free Blind Mode, Live Captions, and Smart Text Reader.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "theme_color": "#2B4ACB",
+  "background_color": "#0B1120",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "192x192 512x512",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
