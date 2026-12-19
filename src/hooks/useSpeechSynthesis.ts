@@ -7,6 +7,13 @@ export interface WordRange {
 
 export type SpeechStatus = 'idle' | 'playing' | 'paused';
 
+export interface SpeakOptions {
+  key?: string;
+  rateOverride?: number;
+  onEnd?: () => void;
+  onError?: (msg: string) => void;
+}
+
 export function useSpeechSynthesis(defaultRate = 1) {
   const supported = typeof window !== 'undefined' && 'speechSynthesis' in window;
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
@@ -17,9 +24,12 @@ export function useSpeechSynthesis(defaultRate = 1) {
   const [activeKey, setActiveKey] = useState<string | null>(null);
   const [boundarySeen, setBoundarySeen] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+  const [lastSpokenText, setLastSpokenText] = useState<string>('');
 
   const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
   const sourceTextRef = useRef<string>('');
+  const lastSpokenTextRef = useRef<string>('');
+  const lastSpokenKeyRef = useRef<string | undefined>(undefined);
 
   useEffect(() => {
     setRate(defaultRate);
@@ -33,7 +43,8 @@ export function useSpeechSynthesis(defaultRate = 1) {
       setVoices(list);
       setSelectedVoiceUri((prev) => {
         if (prev && list.some((v) => v.voiceURI === prev)) return prev;
-        const preferred = list.find((v) => v.default) || list.find((v) => v.lang.startsWith('en')) || list[0];
+        const preferred =
+          list.find((v) => v.default) || list.find((v) => v.lang.startsWith('en')) || list[0];
         return preferred ? preferred.voiceURI : '';
       });
     };
@@ -47,8 +58,8 @@ export function useSpeechSynthesis(defaultRate = 1) {
 
   const stop = useCallback(() => {
     if (!supported) return;
-    window.speechSynthesis.cancel();
     utteranceRef.current = null;
+    window.speechSynthesis.cancel();
     setStatus('idle');
     setActiveRange(null);
     setActiveKey(null);
@@ -57,24 +68,31 @@ export function useSpeechSynthesis(defaultRate = 1) {
   useEffect(() => {
     return () => {
       if (supported) {
+        utteranceRef.current = null;
         window.speechSynthesis.cancel();
       }
     };
   }, [supported]);
 
   const speak = useCallback(
-    (text: string, options?: {key?: string; rateOverride?: number}) => {
+    (text: string, options?: SpeakOptions) => {
       if (!supported) {
-        setError('Text-to-speech is not supported by this browser.');
+        const msg = 'Text-to-speech is not supported by this browser.';
+        setError(msg);
+        options?.onError?.(msg);
         return;
       }
       const trimmed = text.trim();
       if (!trimmed) return;
 
       setError(null);
+      utteranceRef.current = null;
       window.speechSynthesis.cancel();
       setBoundarySeen(false);
       sourceTextRef.current = text;
+      lastSpokenTextRef.current = text;
+      lastSpokenKeyRef.current = options?.key;
+      setLastSpokenText(text);
 
       const utterance = new SpeechSynthesisUtterance(text);
       utterance.rate = Math.min(2, Math.max(0.5, options?.rateOverride ?? rate));
@@ -86,19 +104,23 @@ export function useSpeechSynthesis(defaultRate = 1) {
       }
 
       utterance.onstart = () => {
+        if (utteranceRef.current !== utterance) return;
         setStatus('playing');
         setActiveKey(options?.key ?? null);
       };
 
       utterance.onpause = () => {
+        if (utteranceRef.current !== utterance) return;
         setStatus('paused');
       };
 
       utterance.onresume = () => {
+        if (utteranceRef.current !== utterance) return;
         setStatus('playing');
       };
 
       utterance.onboundary = (event) => {
+        if (utteranceRef.current !== utterance) return;
         if (event.name !== 'word' && event.charIndex === undefined) return;
         setBoundarySeen(true);
         const start = event.charIndex;
@@ -114,26 +136,42 @@ export function useSpeechSynthesis(defaultRate = 1) {
       };
 
       utterance.onend = () => {
+        if (utteranceRef.current !== utterance) return;
+        utteranceRef.current = null;
         setStatus('idle');
         setActiveRange(null);
         setActiveKey(null);
-        utteranceRef.current = null;
+        options?.onEnd?.();
       };
 
       utterance.onerror = (event) => {
+        if (utteranceRef.current !== utterance) return;
         if (event.error === 'interrupted' || event.error === 'canceled') {
           return;
         }
+        utteranceRef.current = null;
         setStatus('idle');
         setActiveRange(null);
         setActiveKey(null);
-        setError('Unable to play speech with the selected voice. Try another voice or browser.');
+        const msg =
+          'Unable to play speech with the selected voice. Try another voice or browser.';
+        setError(msg);
+        options?.onError?.(msg);
       };
 
       utteranceRef.current = utterance;
       window.speechSynthesis.speak(utterance);
     },
     [rate, selectedVoiceUri, supported, voices],
+  );
+
+  const repeat = useCallback(
+    (key?: string) => {
+      const text = lastSpokenTextRef.current;
+      if (!text.trim()) return;
+      speak(text, {key: key ?? lastSpokenKeyRef.current});
+    },
+    [speak],
   );
 
   const pause = useCallback(() => {
@@ -160,7 +198,9 @@ export function useSpeechSynthesis(defaultRate = 1) {
     activeKey,
     boundarySeen,
     error,
+    lastSpokenText,
     speak,
+    repeat,
     pause,
     resume,
     stop,

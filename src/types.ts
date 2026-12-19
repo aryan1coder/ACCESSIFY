@@ -43,7 +43,39 @@ export interface ImageAnalysisResult {
   extractedText: string;
   visualContext: string;
   accessibilityObservations?: string;
+  relativePositions?: string;
+  uncertainty?: string;
   altText: string;
+}
+
+export type VisionMode = 'photo' | 'live';
+
+export type LiveSceneConfidence = 'high' | 'medium' | 'low';
+
+export interface LiveSceneObject {
+  name: string;
+  position: string;
+  confidence: LiveSceneConfidence;
+}
+
+export interface LiveSceneResult {
+  summary: string;
+  hasMeaningfulChange: boolean;
+  confidence: LiveSceneConfidence;
+  objects: LiveSceneObject[];
+  newObservations: string[];
+  textDetected: string;
+  visibilityNote: string;
+  shouldSpeak: boolean;
+}
+
+export interface LiveSceneHistoryItem {
+  id: string;
+  timestamp: string;
+  summary: string;
+  confidence: LiveSceneConfidence;
+  newObservations?: string[];
+  visibilityNote?: string;
 }
 
 export interface ActiveImageContext {

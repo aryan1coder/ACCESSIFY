@@ -33,29 +33,34 @@ function getInitialPage(): PageId {
 
 function AccessifyShell() {
   const [page, setPage] = useState<PageId>(getInitialPage);
-  const {preferences, updatePreferences, notify} = useAccessibility();
+  const {preferences, updatePreferences, notify, clearToasts} = useAccessibility();
 
-  const navigate = useCallback((next: PageId) => {
-    setPage(next);
-    if (typeof window !== 'undefined') {
-      const targetHash = next === 'landing' ? '' : `#${next}`;
-      if (window.location.hash !== targetHash) {
-        window.history.pushState(null, '', targetHash || window.location.pathname);
+  const navigate = useCallback(
+    (next: PageId) => {
+      clearToasts();
+      setPage(next);
+      if (typeof window !== 'undefined') {
+        const targetHash = next === 'landing' ? '' : `#${next}`;
+        if (window.location.hash !== targetHash) {
+          window.history.pushState(null, '', targetHash || window.location.pathname);
+        }
+        window.scrollTo({top: 0, behavior: 'auto'});
       }
-      window.scrollTo({top: 0, behavior: 'auto'});
-    }
-    window.requestAnimationFrame(() => {
-      document.getElementById('main-content')?.focus({preventScroll: true});
-    });
-  }, []);
+      window.requestAnimationFrame(() => {
+        document.getElementById('main-content')?.focus({preventScroll: true});
+      });
+    },
+    [clearToasts],
+  );
 
   useEffect(() => {
     const onPopState = () => {
+      clearToasts();
       setPage(getInitialPage());
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, []);
+  }, [clearToasts]);
 
   // Global keyboard shortcuts (Alt+1..6, Alt+H high contrast, Alt+D theme toggle)
   useEffect(() => {
@@ -85,12 +90,18 @@ function AccessifyShell() {
         e.preventDefault();
         const nextTheme = preferences.theme === 'high-contrast' ? 'light' : 'high-contrast';
         updatePreferences({theme: nextTheme});
-        notify(nextTheme === 'high-contrast' ? 'High contrast mode enabled.' : 'High contrast mode disabled.');
+        notify(
+          nextTheme === 'high-contrast'
+            ? 'High contrast mode enabled.'
+            : 'High contrast mode disabled.',
+          'info',
+          {key: 'theme'},
+        );
       } else if (key === 'd') {
         e.preventDefault();
         const nextTheme = preferences.theme === 'dark' ? 'light' : 'dark';
         updatePreferences({theme: nextTheme});
-        notify(`Switched to ${nextTheme} theme.`);
+        notify(`Switched to ${nextTheme} theme.`, 'info', {key: 'theme'});
       }
     };
 

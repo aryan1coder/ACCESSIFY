@@ -30,7 +30,7 @@ export const TOOL_META: Record<
     shortLabel: 'Image Studio',
     page: 'image',
     description:
-      'Describe photos, signs, charts, and labels in plain language with extracted text and instant audio playback.',
+      'Use Photo Understanding and the voice-guided Live Scene Guide to describe photos, signs, labels, and surroundings in plain language with extracted text and instant audio playback.',
     shortcut: 'Alt + 2',
   },
   reader: {
@@ -88,3 +88,9 @@ export const SAMPLE_READING_TEXT = `Accessible digital content removes unnecessa
 Plain language matters just as much as technical markup. Short paragraphs, concrete verbs, and predictable page structure lower cognitive load for people using screen readers, voice dictation, magnification tools, or captions in noisy environments.
 
 Use Smart Text Reader to adjust speaking speed, switch between installed system voices, or send this passage directly to the Accessibility Assistant for a concise summary.`;
+
+export const VISION_SAFETY_DISCLAIMER =
+  'ACCESSIFY Vision Assistant is an assistive visual observation tool and is NOT a replacement for a white cane, guide dog, or trained human assistance. It never guarantees obstacle detection and never gives road-crossing or route-safety instructions.';
+
+export const VISION_PRIVACY_NOTE =
+  'Images and live camera frames are sent to the server only after your explicit action and consent, processed transiently (store: false), and never saved to localStorage or activity history.';

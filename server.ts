@@ -1,9 +1,9 @@
 import dotenv from 'dotenv';
-import express, {type Request, type Response} from 'express';
+import express, {type NextFunction, type Request, type Response} from 'express';
 import path from 'path';
 import fs from 'fs';
 import {fileURLToPath} from 'url';
-import {GoogleGenAI} from '@google/genai';
+import {GoogleGenAI, type Interactions} from '@google/genai';
 
 dotenv.config();
 
@@ -15,8 +15,23 @@ const IS_PROD = process.env.NODE_ENV === 'production';
 
 const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_LIVE_FRAME_BYTES = 2 * 1024 * 1024;
 const MAX_PDF_BYTES = 10 * 1024 * 1024;
-const MODEL_NAME = 'gemini-helium';
+const MAX_IMAGE_DIMENSION = 8192;
+const MAX_QUESTION_LEN = 1000;
+const MODEL_NAME = (process.env.GEMINI_MODEL || '').trim() || 'gemini-helium';
+const FALLBACK_MODEL = (process.env.GEMINI_FALLBACK_MODEL || '').trim();
+const AI_CLIENT_HEADERS = {'User-Agent': 'aistudio-build'};
+const INTERACTION_REQUEST_OPTIONS = {headers: AI_CLIENT_HEADERS};
+
+const VISION_SAFETY_INSTRUCTIONS =
+  'Safety rules (mandatory): ' +
+  'Describe strictly and honestly based ONLY on what is actually visible in the frame or provided context. ' +
+  'Never invent objects, people, text, distances, or environmental details. ' +
+  'Never claim certainty about unclear, blurry, obstructed, glare-affected, or dimly lit details; state uncertainty explicitly. ' +
+  'You are an assistive visual observation tool ONLY and are NOT a replacement for a white cane, guide dog, or trained human assistance. ' +
+  'Never guarantee obstacle detection or claim that a path or route is clear or safe. ' +
+  'Never give road-crossing, traffic-crossing, or route-safety instructions or judgments.';
 
 function getAiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -25,7 +40,119 @@ function getAiClient(): GoogleGenAI | null {
   }
   return new GoogleGenAI({
     apiKey,
-    httpOptions: {headers: {'User-Agent': 'aistudio-build'}},
+    httpOptions: {headers: AI_CLIENT_HEADERS},
+  });
+}
+
+function redactSensitive(input: string): string {
+  let text = input;
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (apiKey && apiKey.length >= 8) {
+    text = text.split(apiKey).join('[redacted-key]');
+  }
+  return text
+    .replace(/data:[^;]+;base64,[A-Za-z0-9+/=\s]+/g, '[redacted-data-url]')
+    .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[redacted-key]')
+    .replace(/([?&]key=)[^&\s"'<>)]+/gi, '$1[redacted]')
+    .replace(/((?:api[_-]?key|x-goog-api-key)\s*["']?\s*[:=]\s*["']?)[^\s"',}]+/gi, '$1[redacted]')
+    .replace(/https?:\/\/[^\s"'<>)]+/gi, '[redacted-url]');
+}
+
+function getErrorStatus(err: unknown): number | undefined {
+  if (!err || typeof err !== 'object') {
+    return undefined;
+  }
+  const e = err as {status?: unknown; statusCode?: unknown; code?: unknown};
+  for (const candidate of [e.status, e.statusCode, e.code]) {
+    if (typeof candidate === 'number' && Number.isFinite(candidate)) {
+      return candidate;
+    }
+    if (typeof candidate === 'string' && /^\d{3}$/.test(candidate.trim())) {
+      return Number(candidate.trim());
+    }
+  }
+  return undefined;
+}
+
+function isQuotaOrRateLimitError(err: unknown): boolean {
+  const status = getErrorStatus(err);
+  if (status === 429) {
+    return true;
+  }
+  const raw = err instanceof Error ? err.message : String(err);
+  const lower = redactSensitive(raw).toLowerCase();
+  return (
+    lower.includes('resource_exhausted') ||
+    lower.includes('429') ||
+    lower.includes('quota') ||
+    lower.includes('rate limit') ||
+    lower.includes('rate_limit') ||
+    lower.includes('too many requests')
+  );
+}
+
+function extractRetryWindow(redactedMessage: string): string | undefined {
+  const phraseMatch = redactedMessage.match(
+    /(?:retry|try again)\s+in\s+((?:\d+\s*h\s*)?(?:\d+\s*m\s*)?(?:\d+(?:\.\d+)?\s*s))/i,
+  );
+  if (phraseMatch?.[1]) {
+    const normalized = phraseMatch[1]
+      .replace(/(\d+)\.\d+(\s*s)/i, '$1$2')
+      .replace(/\s+/g, '')
+      .toLowerCase();
+    // Drop trailing seconds when hours are already present for concise readability (e.g., 1h10m22s -> 1h10m)
+    const compact = normalized.match(/^(\d+h\d+m)\d+s$/)?.[1] || normalized;
+    if (/^[0-9hms]{1,20}$/.test(compact)) {
+      return compact;
+    }
+  }
+
+  const delayMatch = redactedMessage.match(/retryDelay["']?\s*[:=]\s*["']?(\d+)(?:\.\d+)?s/i);
+  if (delayMatch?.[1]) {
+    const totalSec = Number(delayMatch[1]);
+    if (Number.isFinite(totalSec) && totalSec > 0) {
+      const hours = Math.floor(totalSec / 3600);
+      const mins = Math.floor((totalSec % 3600) / 60);
+      const secs = totalSec % 60;
+      if (hours > 0 && mins > 0) return `${hours}h${mins}m`;
+      if (hours > 0) return `${hours}h`;
+      if (mins > 0 && secs > 0) return `${mins}m${secs}s`;
+      if (mins > 0) return `${mins}m`;
+      return `${secs}s`;
+    }
+  }
+
+  return undefined;
+}
+
+function logSafeError(context: string, err: unknown): void {
+  if (err && typeof err === 'object') {
+    const e = err as {name?: unknown; status?: unknown; code?: unknown; message?: unknown};
+    const name = typeof e.name === 'string' ? e.name.slice(0, 60) : 'Error';
+    const status =
+      typeof e.status === 'number' || typeof e.status === 'string'
+        ? String(e.status).slice(0, 20)
+        : undefined;
+    const code =
+      typeof e.code === 'number' || typeof e.code === 'string'
+        ? String(e.code).slice(0, 40)
+        : undefined;
+    const rawMsg = typeof e.message === 'string' ? e.message : '';
+    const summary = redactSensitive(rawMsg)
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 200);
+    console.error(`${context}:`, {
+      name,
+      ...(status ? {status} : {}),
+      ...(code ? {code} : {}),
+      message: summary || 'Unknown error',
+    });
+    return;
+  }
+  console.error(`${context}:`, {
+    name: 'UnknownError',
+    message: redactSensitive(String(err)).replace(/\s+/g, ' ').trim().slice(0, 200),
   });
 }
 
@@ -43,46 +170,345 @@ function stripDataUrlPrefix(raw: string): {data: string; detectedMime?: string} 
   return {data: raw.trim()};
 }
 
-function mapGeminiError(err: unknown): {status: number; message: string} {
-  const raw = err instanceof Error ? err.message : String(err);
-  const lower = raw.toLowerCase();
+function parseJsonResponse(rawText: string): Record<string, unknown> {
+  const trimmed = rawText.trim();
+  const fenceMatch = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  const candidate = fenceMatch ? fenceMatch[1].trim() : trimmed;
+  const parsed: unknown = JSON.parse(candidate);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Structured response must be a JSON object.');
+  }
+  return parsed as Record<string, unknown>;
+}
+
+type ImageInspectionResult =
+  | {valid: true; width: number; height: number; byteSize: number}
+  | {valid: false; error: string};
+
+function inspectPngDimensions(buf: Buffer): {width: number; height: number} | null {
+  if (buf.length < 24) return null;
+  const pngSig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  for (let i = 0; i < pngSig.length; i++) {
+    if (buf[i] !== pngSig[i]) return null;
+  }
+  if (buf.toString('ascii', 12, 16) !== 'IHDR') return null;
+  return {
+    width: buf.readUInt32BE(16),
+    height: buf.readUInt32BE(20),
+  };
+}
+
+function inspectJpegDimensions(buf: Buffer): {width: number; height: number} | null {
+  if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return null;
+  let offset = 2;
+  while (offset + 1 < buf.length) {
+    if (buf[offset] !== 0xff) return null;
+    while (offset < buf.length && buf[offset] === 0xff) {
+      offset++;
+    }
+    if (offset >= buf.length) return null;
+    const marker = buf[offset++];
+
+    // Standalone markers with no length field
+    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      continue;
+    }
+    // End of image or start of scan without seeing SOF
+    if (marker === 0xd9 || marker === 0xda) {
+      return null;
+    }
+    if (offset + 2 > buf.length) return null;
+    const segmentLength = buf.readUInt16BE(offset);
+    if (segmentLength < 2 || offset + segmentLength > buf.length) return null;
+
+    if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+      if (segmentLength < 7 || offset + 7 > buf.length) return null;
+      return {
+        height: buf.readUInt16BE(offset + 3),
+        width: buf.readUInt16BE(offset + 5),
+      };
+    }
+
+    offset += segmentLength;
+  }
+  return null;
+}
+
+function inspectWebpDimensions(buf: Buffer): {width: number; height: number} | null {
+  if (buf.length < 20) return null;
+  if (buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WEBP') {
+    return null;
+  }
+  const chunkType = buf.toString('ascii', 12, 16);
+
+  if (chunkType === 'VP8 ') {
+    if (buf.length < 30) return null;
+    // Keyframe flag is bit 0 of frame tag (must be 0 for keyframe)
+    if ((buf[20] & 0x01) !== 0) return null;
+    if (buf[23] !== 0x9d || buf[24] !== 0x01 || buf[25] !== 0x2a) return null;
+    return {
+      width: buf.readUInt16LE(26) & 0x3fff,
+      height: buf.readUInt16LE(28) & 0x3fff,
+    };
+  }
+
+  if (chunkType === 'VP8L') {
+    if (buf.length < 25 || buf[20] !== 0x2f) return null;
+    const bits = buf.readUInt32LE(21);
+    return {
+      width: (bits & 0x3fff) + 1,
+      height: ((bits >> 14) & 0x3fff) + 1,
+    };
+  }
+
+  if (chunkType === 'VP8X') {
+    if (buf.length < 30) return null;
+    return {
+      width: 1 + buf.readUIntLE(24, 3),
+      height: 1 + buf.readUIntLE(27, 3),
+    };
+  }
+
+  return null;
+}
+
+function inspectImageBuffer(
+  base64: string,
+  declaredMime: string,
+  maxBytes: number = MAX_IMAGE_BYTES,
+): ImageInspectionResult {
+  const mime = declaredMime.toLowerCase();
+  if (!ALLOWED_IMAGE_MIMES.has(mime)) {
+    return {
+      valid: false,
+      error: 'Unsupported image format. Please upload a PNG, JPEG, or WebP image.',
+    };
+  }
+
+  const cleaned = base64.replace(/\s+/g, '');
+  if (!cleaned || cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned)) {
+    return {
+      valid: false,
+      error: 'Invalid image data encoding. Please provide a valid PNG, JPEG, or WebP image.',
+    };
+  }
+
+  const estimatedBytes = estimateBase64Bytes(cleaned);
+  if (estimatedBytes === 0 || estimatedBytes > maxBytes) {
+    const maxMb = Math.round((maxBytes / (1024 * 1024)) * 10) / 10;
+    return {
+      valid: false,
+      error: `Image exceeds the ${maxMb} MB limit or is empty. Please choose a smaller image.`,
+    };
+  }
+
+  const buf = Buffer.from(cleaned, 'base64');
+  if (buf.length === 0 || buf.length > maxBytes) {
+    const maxMb = Math.round((maxBytes / (1024 * 1024)) * 10) / 10;
+    return {
+      valid: false,
+      error: `Image exceeds the ${maxMb} MB limit or is empty. Please choose a smaller image.`,
+    };
+  }
+
+  let dims: {width: number; height: number} | null = null;
+  if (mime === 'image/png') {
+    dims = inspectPngDimensions(buf);
+  } else if (mime === 'image/jpeg') {
+    dims = inspectJpegDimensions(buf);
+  } else if (mime === 'image/webp') {
+    dims = inspectWebpDimensions(buf);
+  }
+
+  if (!dims) {
+    return {
+      valid: false,
+      error: 'Image file header is invalid or does not match the declared format (PNG, JPEG, or WebP).',
+    };
+  }
 
   if (
+    !Number.isInteger(dims.width) ||
+    !Number.isInteger(dims.height) ||
+    dims.width < 1 ||
+    dims.height < 1 ||
+    dims.width > MAX_IMAGE_DIMENSION ||
+    dims.height > MAX_IMAGE_DIMENSION
+  ) {
+    return {
+      valid: false,
+      error: `Image dimensions must be between 1x1 and ${MAX_IMAGE_DIMENSION}x${MAX_IMAGE_DIMENSION} pixels.`,
+    };
+  }
+
+  return {
+    valid: true,
+    width: dims.width,
+    height: dims.height,
+    byteSize: buf.length,
+  };
+}
+
+interface RateLimiterOptions {
+  windowMs: number;
+  max: number;
+  label: string;
+}
+
+function createRateLimiter({windowMs, max, label}: RateLimiterOptions) {
+  const buckets = new Map<string, number[]>();
+
+  const cleanupInterval = setInterval(() => {
+    const cutoff = Date.now() - windowMs;
+    for (const [key, timestamps] of buckets.entries()) {
+      const fresh = timestamps.filter((t) => t > cutoff);
+      if (fresh.length === 0) {
+        buckets.delete(key);
+      } else {
+        buckets.set(key, fresh);
+      }
+    }
+  }, Math.max(windowMs, 30_000));
+  cleanupInterval.unref();
+
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const now = Date.now();
+    const cutoff = now - windowMs;
+    const recent = (buckets.get(ip) || []).filter((t) => t > cutoff);
+
+    if (recent.length >= max) {
+      const oldestInWindow = recent[0];
+      const retryAfterSec = Math.max(1, Math.ceil((oldestInWindow + windowMs - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({
+        error: `Too many requests for ${label}. Please wait ${retryAfterSec}s and try again.`,
+        code: 'RATE_LIMITED',
+        retryAfter: `${retryAfterSec}s`,
+      });
+      return;
+    }
+
+    recent.push(now);
+    buckets.set(ip, recent);
+    next();
+  };
+}
+
+interface MappedGeminiError {
+  status: number;
+  code: string;
+  message: string;
+  retryAfter?: string;
+}
+
+function mapGeminiError(err: unknown, attemptedModel: string = MODEL_NAME): MappedGeminiError {
+  const raw = err instanceof Error ? err.message : String(err);
+  const redacted = redactSensitive(raw);
+  const lower = redacted.toLowerCase();
+  const status = getErrorStatus(err);
+
+  const isDailyQuota =
+    lower.includes('per day') ||
+    lower.includes('perday') ||
+    lower.includes('free tier') ||
+    lower.includes('free_tier') ||
+    lower.includes('daily');
+  const isRateOrQuota = isQuotaOrRateLimitError(err);
+
+  if (isRateOrQuota && isDailyQuota) {
+    const retryAfter = extractRetryWindow(redacted);
+    const retryClause = retryAfter ? ` Try again in about ${retryAfter}.` : '';
+    return {
+      status: 429,
+      code: 'QUOTA_EXHAUSTED',
+      ...(retryAfter ? {retryAfter} : {}),
+      message:
+        `The AI model (${attemptedModel}) has reached its daily API quota.${retryClause} ` +
+        'Check your Gemini API quota or billing settings, or configure GEMINI_MODEL to another available model.',
+    };
+  }
+
+  if (isRateOrQuota) {
+    const retryAfter = extractRetryWindow(redacted);
+    const retryClause = retryAfter ? ` Please wait about ${retryAfter} and try again.` : ' Please wait a moment and try again.';
+    return {
+      status: 429,
+      code: 'RATE_LIMITED',
+      ...(retryAfter ? {retryAfter} : {}),
+      message:
+        `AI request rate limit reached for ${attemptedModel}.${retryClause} ` +
+        'If this persists, check your API quota/billing or configure GEMINI_MODEL.',
+    };
+  }
+
+  const isExplicitInvalidKey =
     lower.includes('api_key_invalid') ||
     lower.includes('api key not valid') ||
-    lower.includes('permission_denied') ||
-    lower.includes('403')
+    lower.includes('invalid api key');
+
+  if (
+    !isExplicitInvalidKey &&
+    (status === 403 || lower.includes('permission_denied') || lower.includes('403')) &&
+    (lower.includes('billing') || lower.includes('project') || lower.includes('suspended'))
   ) {
     return {
       status: 403,
+      code: 'BILLING_RESTRICTED',
       message:
-        'The Gemini API key could not be validated. Please check your GEMINI_API_KEY in the Settings > Secrets panel.',
+        'Your Gemini API project or billing configuration is restricting this request. Check that billing and the Gemini API are enabled for your project.',
     };
   }
-  if (lower.includes('resource_exhausted') || lower.includes('429') || lower.includes('quota')) {
+
+  if (
+    status === 401 ||
+    isExplicitInvalidKey ||
+    ((status === 403 || lower.includes('permission_denied') || lower.includes('403')) &&
+      (lower.includes('api key') || lower.includes('unauthorized') || lower.includes('permission_denied')))
+  ) {
     return {
-      status: 429,
+      status: status === 403 ? 403 : 401,
+      code: 'INVALID_API_KEY',
       message:
-        'AI request limit reached right now. Please wait a moment and try again, or verify your API quota in Settings > Secrets.',
+        'The Gemini API key could not be validated. Verify that GEMINI_API_KEY is set correctly in your server environment.',
     };
   }
-  if (lower.includes('not_found') || lower.includes('404')) {
+
+  if (
+    status === 404 ||
+    lower.includes('not_found') ||
+    lower.includes('404') ||
+    lower.includes('no longer available')
+  ) {
     return {
-      status: 502,
-      message: `The AI model (${MODEL_NAME}) is temporarily unavailable. Please try again shortly.`,
+      status: 404,
+      code: 'MODEL_UNAVAILABLE',
+      message: `The configured AI model (${attemptedModel}) is unavailable or unsupported. Check GEMINI_MODEL in your server environment.`,
     };
   }
-  if (lower.includes('invalid_argument') || lower.includes('400')) {
+
+  if (status === 400 || lower.includes('invalid_argument') || lower.includes('400')) {
     return {
       status: 400,
+      code: 'INVALID_REQUEST',
       message: 'The uploaded content could not be processed. Please verify the file format and try again.',
     };
   }
 
   return {
     status: 502,
+    code: 'UPSTREAM_ERROR',
     message: 'Unable to reach the AI service right now. Please check your connection and retry.',
   };
+}
+
+function sendMappedError(res: Response, err: unknown, attemptedModel: string = MODEL_NAME): void {
+  const mapped = mapGeminiError(err, attemptedModel);
+  res.status(mapped.status).json({
+    error: mapped.message,
+    code: mapped.code,
+    ...(mapped.retryAfter ? {retryAfter: mapped.retryAfter} : {}),
+  });
 }
 
 async function withRetry<T>(fn: () => Promise<T>, attempts = 2): Promise<T> {
@@ -92,13 +518,22 @@ async function withRetry<T>(fn: () => Promise<T>, attempts = 2): Promise<T> {
       return await fn();
     } catch (err) {
       lastError = err;
+      // Never retry 429 quota/rate-limit errors — fail fast.
+      if (isQuotaOrRateLimitError(err)) {
+        throw err;
+      }
+      const status = getErrorStatus(err);
       const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
       const isTransient =
+        status === 503 ||
+        status === 504 ||
         msg.includes('503') ||
         msg.includes('504') ||
         msg.includes('unavailable') ||
         msg.includes('timeout') ||
-        msg.includes('econnreset');
+        msg.includes('econnreset') ||
+        msg.includes('etimedout') ||
+        msg.includes('eai_again');
       if (!isTransient || i === attempts) {
         throw err;
       }
@@ -106,6 +541,77 @@ async function withRetry<T>(fn: () => Promise<T>, attempts = 2): Promise<T> {
     }
   }
   throw lastError;
+}
+
+type ModelInteractionParams = Omit<
+  Interactions.InteractionCreateParams.CreateModelInteractionParamsNonStreaming,
+  'model' | 'store'
+>;
+type InteractionResult = {output_text?: string | null};
+
+async function createInteractionWithFallback(
+  ai: GoogleGenAI,
+  params: ModelInteractionParams,
+  context: string,
+): Promise<{interaction: InteractionResult; modelUsed: string}> {
+  const runModel = (model: string): Promise<InteractionResult> =>
+    withRetry(() =>
+      ai.interactions.create(
+        {
+          ...params,
+          model,
+          store: false,
+        },
+        INTERACTION_REQUEST_OPTIONS,
+      ),
+    );
+
+  try {
+    const interaction = await runModel(MODEL_NAME);
+    return {interaction, modelUsed: MODEL_NAME};
+  } catch (err) {
+    if (FALLBACK_MODEL && FALLBACK_MODEL !== MODEL_NAME && isQuotaOrRateLimitError(err)) {
+      const status = getErrorStatus(err) ?? 429;
+      console.warn(
+        `${context}: model "${MODEL_NAME}" returned status ${status}; retrying once with fallback model "${FALLBACK_MODEL}".`,
+      );
+      try {
+        const interaction = await runModel(FALLBACK_MODEL);
+        return {interaction, modelUsed: FALLBACK_MODEL};
+      } catch (fallbackErr) {
+        const wrapped = new Error(fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr));
+        Object.assign(wrapped, {
+          status: getErrorStatus(fallbackErr),
+          name: fallbackErr instanceof Error ? fallbackErr.name : 'Error',
+          _attemptedModel: FALLBACK_MODEL,
+        });
+        throw wrapped;
+      }
+    }
+    throw err;
+  }
+}
+
+function getAttemptedModel(err: unknown): string {
+  if (err && typeof err === 'object' && '_attemptedModel' in err) {
+    const m = (err as {_attemptedModel?: unknown})._attemptedModel;
+    if (typeof m === 'string' && m.trim()) {
+      return m.trim();
+    }
+  }
+  return MODEL_NAME;
+}
+
+const VALID_CONFIDENCE = new Set(['high', 'medium', 'low']);
+
+function normalizeConfidence(value: unknown): 'high' | 'medium' | 'low' {
+  if (typeof value === 'string') {
+    const lower = value.toLowerCase();
+    if (VALID_CONFIDENCE.has(lower)) {
+      return lower as 'high' | 'medium' | 'low';
+    }
+  }
+  return 'low';
 }
 
 const IMAGE_ANALYSIS_SCHEMA = {
@@ -130,6 +636,11 @@ const IMAGE_ANALYSIS_SCHEMA = {
       type: 'string',
       description: 'Description of the environment, setting, background, and orientation cues.',
     },
+    relativePositions: {
+      type: 'string',
+      description:
+        'Explicit spatial relationships between key objects and regions using left, right, above, below, foreground, and background cues.',
+    },
     extractedText: {
       type: 'string',
       description:
@@ -138,12 +649,17 @@ const IMAGE_ANALYSIS_SCHEMA = {
     visualContext: {
       type: 'string',
       description:
-        'Clear, concise practical guidance based strictly on what is visible (for example: safety cues, departure timing, dosage instructions, chart takeaway, or action needed).',
+        'Clear, concise practical observations based strictly on what is visible (for example: departure timing, dosage instructions, chart takeaway, or sign meaning). Never give road-crossing or route-safety instructions.',
     },
     accessibilityObservations: {
       type: 'string',
       description:
-        'Potential obstacles, steps, narrow paths, glare, low lighting, or accessibility-relevant observations based strictly on what is visible. State clearly if no obvious obstacles are visible.',
+        'Potential obstacles, steps, narrow paths, glare, low lighting, or accessibility-relevant observations based strictly on what is visible. Never guarantee a path is clear or obstacle-free.',
+    },
+    uncertainty: {
+      type: 'string',
+      description:
+        'Any unclear details, blur, glare, low light, cropping, or obstructions that limit visual certainty. Use an empty string if visibility is clear.',
     },
     altText: {
       type: 'string',
@@ -155,26 +671,168 @@ const IMAGE_ANALYSIS_SCHEMA = {
     'detailedDescription',
     'objects',
     'surroundings',
+    'relativePositions',
     'extractedText',
     'visualContext',
     'accessibilityObservations',
+    'uncertainty',
     'altText',
   ],
 };
 
-async function startServer() {
-  const app = express();
-  app.use(express.json({limit: '18mb'}));
+const LIVE_SCENE_SCHEMA = {
+  type: 'object',
+  properties: {
+    summary: {
+      type: 'string',
+      description:
+        'One concise natural sentence for spoken guidance (or up to two sentences when detailed). Prioritize newly observed objects and meaningful changes compared to prior context. Use "No significant change visible." if unchanged.',
+    },
+    hasMeaningfulChange: {
+      type: 'boolean',
+      description:
+        'True only if new objects, text, lighting/visibility changes, or notable position changes appear relative to previousSummary and recentObjects.',
+    },
+    confidence: {
+      type: 'string',
+      enum: ['high', 'medium', 'low'],
+      description: 'Overall confidence in the scene observations given image clarity and lighting.',
+    },
+    objects: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          name: {type: 'string'},
+          position: {type: 'string'},
+          confidence: {type: 'string', enum: ['high', 'medium', 'low']},
+        },
+        required: ['name', 'position', 'confidence'],
+      },
+      description: 'Up to 8 clearly visible objects with concise position cues and confidence.',
+    },
+    newObservations: {
+      type: 'array',
+      items: {type: 'string'},
+      description: 'Up to 6 short observations newly seen compared to prior context.',
+    },
+    textDetected: {
+      type: 'string',
+      description: 'Short clearly legible OCR text visible in the frame. Empty string if none.',
+    },
+    visibilityNote: {
+      type: 'string',
+      description: 'Note on blur, low light, glare, or camera obstruction. Empty string if clear.',
+    },
+    shouldSpeak: {
+      type: 'boolean',
+      description:
+        'False if unchanged OR low confidence without a critical visibility warning. True only for meaningful medium/high-confidence changes or important visibility warnings.',
+    },
+  },
+  required: [
+    'summary',
+    'hasMeaningfulChange',
+    'confidence',
+    'objects',
+    'newObservations',
+    'textDetected',
+    'visibilityNote',
+    'shouldSpeak',
+  ],
+};
 
-  app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({status: 'ok', configured: getAiClient() !== null});
+const VISION_QUESTION_SCHEMA = {
+  type: 'object',
+  properties: {
+    answer: {
+      type: 'string',
+      description:
+        'Clear, concise answer grounded strictly in the provided image and/or scene context.',
+    },
+    uncertainty: {
+      type: 'string',
+      description:
+        'Any missing context, blur, low light, glare, or details that cannot be verified from the provided inputs. Empty string if the answer is fully clear.',
+    },
+  },
+  required: ['answer', 'uncertainty'],
+};
+
+export function createApiApp(): express.Express {
+  const app = express();
+  app.use(express.json({limit: '14mb'}));
+
+  // Return clean JSON for oversized or malformed JSON request bodies
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (!err || typeof err !== 'object') {
+      next(err);
+      return;
+    }
+    const e = err as {type?: string; status?: number; statusCode?: number};
+    if (e.type === 'entity.too.large' || e.status === 413 || e.statusCode === 413) {
+      res.status(413).json({
+        error: 'Request payload is too large. Please upload a smaller image or document.',
+      });
+      return;
+    }
+    if (e.type === 'entity.parse.failed' || (err instanceof SyntaxError && req.path.startsWith('/api/'))) {
+      res.status(400).json({
+        error: 'Invalid JSON payload.',
+      });
+      return;
+    }
+    next(err);
   });
 
-  app.post('/api/analyze-image', async (req: Request, res: Response) => {
+  const analyzeImageLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 20,
+    label: 'image analysis',
+  });
+  const liveSceneLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 45,
+    label: 'live scene guidance',
+  });
+  const visionQuestionLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 30,
+    label: 'vision questions',
+  });
+  const assistantLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 30,
+    label: 'assistant requests',
+  });
+  const extractDocumentLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 15,
+    label: 'document extraction',
+  });
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({
+      status: 'ok',
+      configured: getAiClient() !== null,
+      model: MODEL_NAME,
+      fallbackConfigured: Boolean(FALLBACK_MODEL && FALLBACK_MODEL !== MODEL_NAME),
+      capabilities: {
+        photoUnderstanding: true,
+        liveSceneGuide: true,
+        visionQuestions: true,
+        documentExtraction: true,
+      },
+    });
+  });
+
+  app.post('/api/analyze-image', analyzeImageLimiter, async (req: Request, res: Response) => {
     const ai = getAiClient();
     if (!ai) {
       res.status(503).json({
-        error: 'GEMINI_API_KEY is not configured. Please add your key in the Settings > Secrets panel.',
+        error:
+          'GEMINI_API_KEY is not configured on the server. Set GEMINI_API_KEY in your .env file locally or in your deployment environment variables.',
+        code: 'API_KEY_MISSING',
       });
       return;
     }
@@ -188,32 +846,23 @@ async function startServer() {
     const {data, detectedMime} = stripDataUrlPrefix(imageBase64);
     const resolvedMime = (typeof mimeType === 'string' && mimeType ? mimeType : detectedMime || '').toLowerCase();
 
-    if (!ALLOWED_IMAGE_MIMES.has(resolvedMime)) {
-      res.status(400).json({
-        error: 'Unsupported image format. Please upload a PNG, JPEG, or WebP image.',
-      });
-      return;
-    }
-
-    const byteSize = estimateBase64Bytes(data);
-    if (byteSize === 0 || byteSize > MAX_IMAGE_BYTES) {
-      res.status(400).json({
-        error: 'Image exceeds the 8 MB limit or is empty. Please choose a smaller image.',
-      });
+    const inspection = inspectImageBuffer(data, resolvedMime, MAX_IMAGE_BYTES);
+    if (!inspection.valid) {
+      res.status(400).json({error: inspection.error});
       return;
     }
 
     try {
       const safeName = typeof fileName === 'string' ? fileName.slice(0, 120) : 'uploaded image';
       const isCamera = source === 'camera';
-      const interaction = await withRetry(() =>
-        ai.interactions.create({
-          model: MODEL_NAME,
+      const {interaction} = await createInteractionWithFallback(
+        ai,
+        {
           system_instruction:
             'You are an accessibility vision specialist helping blind and low-vision users understand images independently. ' +
-            'Describe strictly and honestly based ONLY on what is actually visible in the frame. Never invent objects, people, text, or environmental details. ' +
             'Transcribe every clearly legible word or number on signs, labels, screens, or documents in extractedText. ' +
-            'Prioritize spatial orientation (left, right, center, foreground, background, top, bottom), approximate object positions, and potential obstacles or accessibility observations.',
+            'Prioritize spatial orientation (left, right, above, below, center, foreground, background), approximate object positions, relativePositions, and potential accessibility observations. ' +
+            VISION_SAFETY_INSTRUCTIONS,
           input: [
             {
               type: 'image',
@@ -223,8 +872,8 @@ async function startServer() {
             {
               type: 'text',
               text: isCamera
-                ? `Analyze this captured live camera frame (${safeName}) for a blind or low-vision user. Provide a short summary, detailed visual description, important objects with approximate positions, surroundings, exact visible text via OCR, potential obstacles or accessibility-relevant observations, concise guidance based only on what is visible, and WCAG alt text.`
-                : `Analyze this image (${safeName}) for someone using a screen reader. Provide a short description, detailed description, key objects with approximate positions, surroundings, exact extracted text, accessibility observations, practical visual context, and concise WCAG alt text.`,
+                ? `Analyze this captured live camera frame (${safeName}) for a blind or low-vision user. Provide a short summary, detailed visual description, important objects with approximate positions, surroundings, explicit relativePositions (left/right/above/below/foreground/background), exact visible text via OCR, potential obstacles or accessibility-relevant observations, uncertainty notes for anything unclear, concise visual context based only on what is visible, and WCAG alt text.`
+                : `Analyze this image (${safeName}) for someone using a screen reader. Provide a short description, detailed description, key objects with approximate positions, surroundings, explicit relativePositions (left/right/above/below/foreground/background), exact extracted text, accessibility observations, uncertainty notes for anything unclear, practical visual context, and concise WCAG alt text.`,
             },
           ],
           response_format: {
@@ -233,8 +882,8 @@ async function startServer() {
             schema: IMAGE_ANALYSIS_SCHEMA,
           },
           generation_config: {thinking_level: 'low'},
-          store: false,
-        }),
+        },
+        'Image analysis',
       );
 
       const rawText = interaction.output_text?.trim();
@@ -243,29 +892,322 @@ async function startServer() {
         return;
       }
 
-      const parsed = JSON.parse(rawText);
+      const parsed = parseJsonResponse(rawText);
       res.json({
         shortDescription: String(parsed.shortDescription || ''),
         detailedDescription: String(parsed.detailedDescription || ''),
         objects: Array.isArray(parsed.objects) ? parsed.objects.map(String).filter(Boolean).slice(0, 12) : [],
         surroundings: String(parsed.surroundings || ''),
+        relativePositions: String(parsed.relativePositions || ''),
         extractedText: String(parsed.extractedText || ''),
         visualContext: String(parsed.visualContext || ''),
         accessibilityObservations: String(parsed.accessibilityObservations || ''),
+        uncertainty: String(parsed.uncertainty || ''),
         altText: String(parsed.altText || ''),
       });
     } catch (err) {
-      console.error('Image analysis failed:', err);
-      const mapped = mapGeminiError(err);
-      res.status(mapped.status).json({error: mapped.message});
+      logSafeError('Image analysis failed', err);
+      sendMappedError(res, err, getAttemptedModel(err));
     }
   });
 
-  app.post('/api/extract-document', async (req: Request, res: Response) => {
+  app.post('/api/live-scene', liveSceneLimiter, async (req: Request, res: Response) => {
     const ai = getAiClient();
     if (!ai) {
       res.status(503).json({
-        error: 'GEMINI_API_KEY is not configured. Please add your key in the Settings > Secrets panel.',
+        error:
+          'GEMINI_API_KEY is not configured on the server. Set GEMINI_API_KEY in your .env file locally or in your deployment environment variables.',
+        code: 'API_KEY_MISSING',
+      });
+      return;
+    }
+
+    const {imageBase64, mimeType, previousSummary, recentObjects, detailLevel} = req.body ?? {};
+    if (typeof imageBase64 !== 'string' || imageBase64.trim().length === 0) {
+      res.status(400).json({error: 'Please provide a camera frame to inspect.'});
+      return;
+    }
+
+    const {data, detectedMime} = stripDataUrlPrefix(imageBase64);
+    const resolvedMime = (typeof mimeType === 'string' && mimeType ? mimeType : detectedMime || '').toLowerCase();
+
+    const inspection = inspectImageBuffer(data, resolvedMime, MAX_LIVE_FRAME_BYTES);
+    if (!inspection.valid) {
+      res.status(400).json({error: inspection.error});
+      return;
+    }
+
+    const safePreviousSummary =
+      typeof previousSummary === 'string' ? previousSummary.trim().slice(0, 500) : '';
+    const safeRecentObjects = Array.isArray(recentObjects)
+      ? recentObjects
+          .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+          .map((item) => item.trim().slice(0, 60))
+          .slice(0, 12)
+      : [];
+    const safeDetailLevel: 'brief' | 'detailed' = detailLevel === 'detailed' ? 'detailed' : 'brief';
+
+    try {
+      const contextLines: string[] = [];
+      if (safePreviousSummary) {
+        contextLines.push(`Previous spoken summary: "${safePreviousSummary}"`);
+      }
+      if (safeRecentObjects.length > 0) {
+        contextLines.push(`Recently noted objects: ${safeRecentObjects.join(', ')}`);
+      }
+      contextLines.push(
+        safeDetailLevel === 'detailed'
+          ? 'Detail preference: detailed (up to 2 concise spoken sentences).'
+          : 'Detail preference: brief (1 concise natural spoken sentence).',
+      );
+      contextLines.push(
+        'Compare the current frame against the prior context. Focus on newly observed objects, text, or meaningful scene changes. If unchanged, set hasMeaningfulChange to false, shouldSpeak to false, and summary to "No significant change visible."',
+      );
+
+      const {interaction} = await createInteractionWithFallback(
+        ai,
+        {
+          system_instruction:
+            'You are a concise, calm Live Scene Guide giving spoken visual observations to a blind or low-vision user from periodic camera frames. ' +
+            'Prioritize clarity, spatial position cues (left, right, center, ahead, foreground, background), and meaningful changes over repeating static details. ' +
+            'Only set shouldSpeak to true for meaningful medium/high-confidence changes or important visibility warnings (blur, darkness, glare, obstruction). ' +
+            VISION_SAFETY_INSTRUCTIONS,
+          input: [
+            {
+              type: 'image',
+              mime_type: resolvedMime,
+              data,
+            },
+            {
+              type: 'text',
+              text: contextLines.join('\n'),
+            },
+          ],
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: LIVE_SCENE_SCHEMA,
+          },
+          generation_config: {thinking_level: 'low'},
+        },
+        'Live scene analysis',
+      );
+
+      const rawText = interaction.output_text?.trim();
+      if (!rawText) {
+        res.status(502).json({error: 'The AI did not return a live scene observation. Please try again.'});
+        return;
+      }
+
+      const parsed = parseJsonResponse(rawText);
+      const confidence = normalizeConfidence(parsed.confidence);
+      const hasMeaningfulChange = parsed.hasMeaningfulChange === true;
+      const textDetected = typeof parsed.textDetected === 'string' ? parsed.textDetected.trim().slice(0, 500) : '';
+      const visibilityNote =
+        typeof parsed.visibilityNote === 'string' ? parsed.visibilityNote.trim().slice(0, 300) : '';
+      const summaryRaw = typeof parsed.summary === 'string' ? parsed.summary.trim().slice(0, 600) : '';
+      const summary = summaryRaw || (hasMeaningfulChange ? 'Scene updated.' : 'No significant change visible.');
+
+      const objects = Array.isArray(parsed.objects)
+        ? parsed.objects
+            .filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
+            .map((item) => ({
+              name: typeof item.name === 'string' ? item.name.trim().slice(0, 80) : '',
+              position: typeof item.position === 'string' ? item.position.trim().slice(0, 80) : '',
+              confidence: normalizeConfidence(item.confidence),
+            }))
+            .filter((item) => item.name.length > 0)
+            .slice(0, 8)
+        : [];
+
+      const newObservations = Array.isArray(parsed.newObservations)
+        ? parsed.newObservations
+            .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+            .map((item) => item.trim().slice(0, 140))
+            .slice(0, 6)
+        : [];
+
+      const modelShouldSpeak = parsed.shouldSpeak === true;
+      const hasVisibilityWarning = visibilityNote.length > 0;
+      const shouldSpeak =
+        modelShouldSpeak &&
+        ((hasMeaningfulChange && confidence !== 'low') || hasVisibilityWarning);
+
+      res.json({
+        summary,
+        hasMeaningfulChange,
+        confidence,
+        objects,
+        newObservations,
+        textDetected,
+        visibilityNote,
+        shouldSpeak,
+      });
+    } catch (err) {
+      logSafeError('Live scene analysis failed', err);
+      sendMappedError(res, err, getAttemptedModel(err));
+    }
+  });
+
+  app.post('/api/vision-question', visionQuestionLimiter, async (req: Request, res: Response) => {
+    const ai = getAiClient();
+    if (!ai) {
+      res.status(503).json({
+        error:
+          'GEMINI_API_KEY is not configured on the server. Set GEMINI_API_KEY in your .env file locally or in your deployment environment variables.',
+        code: 'API_KEY_MISSING',
+      });
+      return;
+    }
+
+    const {
+      question,
+      imageBase64,
+      mimeType,
+      sceneSummary,
+      recentObjects,
+      extractedText,
+      history,
+      simpleLanguage,
+    } = req.body ?? {};
+
+    if (typeof question !== 'string' || question.trim().length === 0) {
+      res.status(400).json({error: 'Please enter a question about the image or scene.'});
+      return;
+    }
+
+    const trimmedQuestion = question.trim();
+    if (trimmedQuestion.length > MAX_QUESTION_LEN) {
+      res.status(400).json({
+        error: `Question exceeds the ${MAX_QUESTION_LEN}-character limit. Please shorten your question.`,
+      });
+      return;
+    }
+
+    let validImageBlock: {type: 'image'; mime_type: string; data: string} | null = null;
+    if (imageBase64 !== undefined && imageBase64 !== null && imageBase64 !== '') {
+      if (typeof imageBase64 !== 'string') {
+        res.status(400).json({error: 'Invalid image data provided.'});
+        return;
+      }
+      const {data, detectedMime} = stripDataUrlPrefix(imageBase64);
+      const resolvedMime = (typeof mimeType === 'string' && mimeType ? mimeType : detectedMime || '').toLowerCase();
+      const inspection = inspectImageBuffer(data, resolvedMime, MAX_IMAGE_BYTES);
+      if (!inspection.valid) {
+        res.status(400).json({error: inspection.error});
+        return;
+      }
+      validImageBlock = {
+        type: 'image',
+        mime_type: resolvedMime,
+        data,
+      };
+    }
+
+    const safeHistory = Array.isArray(history)
+      ? history
+          .filter(
+            (m: unknown): m is {role: 'user' | 'assistant'; content: string} =>
+              typeof m === 'object' &&
+              m !== null &&
+              ((m as {role?: unknown}).role === 'user' || (m as {role?: unknown}).role === 'assistant') &&
+              typeof (m as {content?: unknown}).content === 'string' &&
+              (m as {content: string}).content.trim().length > 0,
+          )
+          .map((m) => ({
+            role: m.role,
+            content: m.content.trim().slice(0, 1000),
+          }))
+          .slice(-10)
+      : [];
+
+    const safeSceneSummary =
+      typeof sceneSummary === 'string' ? sceneSummary.trim().slice(0, 1500) : '';
+    const safeRecentObjects = Array.isArray(recentObjects)
+      ? recentObjects
+          .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+          .map((item) => item.trim().slice(0, 80))
+          .slice(0, 12)
+      : [];
+    const safeExtractedText =
+      typeof extractedText === 'string' ? extractedText.trim().slice(0, 4000) : '';
+
+    try {
+      const styleInstruction = simpleLanguage
+        ? 'Use plain, everyday language with short sentences suitable for immediate audio playback.'
+        : 'Answer clearly and concisely so the response works smoothly for both reading and speech playback.';
+
+      const contextParts: string[] = [];
+      if (safeSceneSummary) {
+        contextParts.push(`Latest scene summary:\n${safeSceneSummary}`);
+      }
+      if (safeRecentObjects.length > 0) {
+        contextParts.push(`Observed objects: ${safeRecentObjects.join(', ')}`);
+      }
+      if (safeExtractedText) {
+        contextParts.push(`Visible extracted text:\n${safeExtractedText}`);
+      }
+      if (safeHistory.length > 0) {
+        const transcript = safeHistory
+          .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content}`)
+          .join('\n');
+        contextParts.push(`Recent conversation:\n${transcript}`);
+      }
+      contextParts.push(`User question:\n${trimmedQuestion}`);
+
+      const inputBlocks: Array<{type: 'image'; mime_type: string; data: string} | {type: 'text'; text: string}> = [];
+      if (validImageBlock) {
+        inputBlocks.push(validImageBlock);
+      }
+      inputBlocks.push({type: 'text', text: contextParts.join('\n\n')});
+
+      const {interaction} = await createInteractionWithFallback(
+        ai,
+        {
+          system_instruction:
+            'You answer follow-up visual questions for blind and low-vision users strictly from the provided image and/or scene context. ' +
+            styleInstruction +
+            ' If a detail is not visible or not supported by the provided context, say so honestly and record what is missing in uncertainty. ' +
+            VISION_SAFETY_INSTRUCTIONS,
+          input: inputBlocks,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: VISION_QUESTION_SCHEMA,
+          },
+          generation_config: {thinking_level: 'low'},
+        },
+        'Vision question',
+      );
+
+      const rawText = interaction.output_text?.trim();
+      if (!rawText) {
+        res.status(502).json({error: 'The AI did not return an answer. Please try again.'});
+        return;
+      }
+
+      const parsed = parseJsonResponse(rawText);
+      const answer = typeof parsed.answer === 'string' ? parsed.answer.trim() : '';
+      const uncertainty = typeof parsed.uncertainty === 'string' ? parsed.uncertainty.trim() : '';
+      if (!answer) {
+        res.status(502).json({error: 'The AI returned an empty answer. Please try rephrasing your question.'});
+        return;
+      }
+
+      res.json({answer, uncertainty});
+    } catch (err) {
+      logSafeError('Vision question failed', err);
+      sendMappedError(res, err, getAttemptedModel(err));
+    }
+  });
+
+  app.post('/api/extract-document', extractDocumentLimiter, async (req: Request, res: Response) => {
+    const ai = getAiClient();
+    if (!ai) {
+      res.status(503).json({
+        error:
+          'GEMINI_API_KEY is not configured on the server. Set GEMINI_API_KEY in your .env file locally or in your deployment environment variables.',
+        code: 'API_KEY_MISSING',
       });
       return;
     }
@@ -291,9 +1233,9 @@ async function startServer() {
 
     try {
       const safeName = typeof fileName === 'string' ? fileName.slice(0, 120) : 'document.pdf';
-      const interaction = await withRetry(() =>
-        ai.interactions.create({
-          model: MODEL_NAME,
+      const {interaction} = await createInteractionWithFallback(
+        ai,
+        {
           system_instruction:
             'You are a document accessibility extractor. Transcribe the readable text from the PDF cleanly in natural reading order so a text-to-speech engine can read it smoothly. ' +
             'Use plain paragraphs separated by blank lines. Do not add markdown asterisks, code fences, or commentary before or after the extracted text. ' +
@@ -310,8 +1252,8 @@ async function startServer() {
             },
           ],
           generation_config: {thinking_level: 'low'},
-          store: false,
-        }),
+        },
+        'Document extraction',
       );
 
       const text = interaction.output_text?.trim();
@@ -322,17 +1264,18 @@ async function startServer() {
 
       res.json({text});
     } catch (err) {
-      console.error('Document extraction failed:', err);
-      const mapped = mapGeminiError(err);
-      res.status(mapped.status).json({error: mapped.message});
+      logSafeError('Document extraction failed', err);
+      sendMappedError(res, err, getAttemptedModel(err));
     }
   });
 
-  app.post('/api/assistant', async (req: Request, res: Response) => {
+  app.post('/api/assistant', assistantLimiter, async (req: Request, res: Response) => {
     const ai = getAiClient();
     if (!ai) {
       res.status(503).json({
-        error: 'GEMINI_API_KEY is not configured. Please add your key in the Settings > Secrets panel.',
+        error:
+          'GEMINI_API_KEY is not configured on the server. Set GEMINI_API_KEY in your .env file locally or in your deployment environment variables.',
+        code: 'API_KEY_MISSING',
       });
       return;
     }
@@ -384,7 +1327,8 @@ async function startServer() {
         ALLOWED_IMAGE_MIMES.has(imageContext.mimeType.toLowerCase())
       ) {
         const {data} = stripDataUrlPrefix(imageContext.base64);
-        if (estimateBase64Bytes(data) <= MAX_IMAGE_BYTES) {
+        const inspection = inspectImageBuffer(data, imageContext.mimeType.toLowerCase(), MAX_IMAGE_BYTES);
+        if (inspection.valid) {
           validImageBlock = {
             type: 'image',
             mime_type: imageContext.mimeType.toLowerCase(),
@@ -420,14 +1364,14 @@ async function startServer() {
       }
       inputBlocks.push({type: 'text', text: finalUserText});
 
-      const interaction = await withRetry(() =>
-        ai.interactions.create({
-          model: MODEL_NAME,
+      const {interaction} = await createInteractionWithFallback(
+        ai,
+        {
           system_instruction: systemParts.join('\n\n'),
           input: inputBlocks,
           generation_config: {thinking_level: 'low'},
-          store: false,
-        }),
+        },
+        'Assistant request',
       );
 
       const reply = interaction.output_text?.trim();
@@ -438,11 +1382,20 @@ async function startServer() {
 
       res.json({reply});
     } catch (err) {
-      console.error('Assistant request failed:', err);
-      const mapped = mapGeminiError(err);
-      res.status(mapped.status).json({error: mapped.message});
+      logSafeError('Assistant request failed', err);
+      sendMappedError(res, err, getAttemptedModel(err));
     }
   });
+
+  app.all('/api/*', (_req: Request, res: Response) => {
+    res.status(404).json({error: 'API route not found.'});
+  });
+
+  return app;
+}
+
+async function startServer() {
+  const app = createApiApp();
 
   if (IS_PROD) {
     const distDir = path.resolve(__dirname, 'dist');
@@ -464,7 +1417,7 @@ async function startServer() {
 
     app.use('*', async (req: Request, res: Response, next) => {
       if (req.originalUrl.startsWith('/api/')) {
-        next();
+        res.status(404).json({error: 'API route not found.'});
         return;
       }
       try {
@@ -484,7 +1437,21 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start ACCESSIFY server:', err);
-  process.exit(1);
-});
+function isExecutedDirectly(): boolean {
+  if (process.env.VERCEL || !process.argv[1]) {
+    return false;
+  }
+  const entry = path.resolve(process.argv[1]);
+  const current = path.resolve(__filename);
+  if (process.platform === 'win32') {
+    return entry.toLowerCase() === current.toLowerCase();
+  }
+  return entry === current;
+}
+
+if (isExecutedDirectly()) {
+  startServer().catch((err) => {
+    logSafeError('Failed to start ACCESSIFY server', err);
+    process.exit(1);
+  });
+}

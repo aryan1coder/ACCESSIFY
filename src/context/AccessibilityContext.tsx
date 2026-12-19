@@ -1,9 +1,11 @@
-import React, {createContext, useCallback, useContext, useEffect, useState} from 'react';
+import React, {createContext, useCallback, useContext, useEffect, useRef, useState} from 'react';
 import type {
   AccessibilityPreferences,
   ActiveDocumentContext,
   ActiveImageContext,
   ActivityEntry,
+  FontScale,
+  ThemeMode,
   ToastNotice,
   ToolKey,
   UsageCounts,
@@ -12,6 +14,10 @@ import type {
 const PREFS_KEY = 'accessify_preferences_v1';
 const ACTIVITY_KEY = 'accessify_activity_meta_v1';
 const COUNTS_KEY = 'accessify_usage_counts_v1';
+
+const VALID_THEMES: readonly ThemeMode[] = ['light', 'dark', 'high-contrast'];
+const VALID_FONT_SCALES: readonly FontScale[] = ['normal', 'large', 'xl'];
+const VALID_TOOLS: readonly ToolKey[] = ['image', 'reader', 'captions', 'assistant'];
 
 const DEFAULT_PREFERENCES: AccessibilityPreferences = {
   theme: 'light',
@@ -29,14 +35,101 @@ const EMPTY_COUNTS: UsageCounts = {
   assistant: 0,
 };
 
-function readJson<T>(key: string, fallback: T): T {
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function validatePreferences(raw: unknown): AccessibilityPreferences {
+  if (!isRecord(raw)) return DEFAULT_PREFERENCES;
+
+  const theme =
+    typeof raw.theme === 'string' && (VALID_THEMES as readonly string[]).includes(raw.theme)
+      ? (raw.theme as ThemeMode)
+      : DEFAULT_PREFERENCES.theme;
+
+  const fontScale =
+    typeof raw.fontScale === 'string' &&
+    (VALID_FONT_SCALES as readonly string[]).includes(raw.fontScale)
+      ? (raw.fontScale as FontScale)
+      : DEFAULT_PREFERENCES.fontScale;
+
+  const rawRate = raw.defaultSpeechRate;
+  const defaultSpeechRate =
+    typeof rawRate === 'number' && Number.isFinite(rawRate)
+      ? Math.min(2, Math.max(0.5, rawRate))
+      : DEFAULT_PREFERENCES.defaultSpeechRate;
+
+  return {
+    theme,
+    fontScale,
+    dyslexiaFont:
+      typeof raw.dyslexiaFont === 'boolean' ? raw.dyslexiaFont : DEFAULT_PREFERENCES.dyslexiaFont,
+    reducedMotion:
+      typeof raw.reducedMotion === 'boolean'
+        ? raw.reducedMotion
+        : DEFAULT_PREFERENCES.reducedMotion,
+    enhancedFocus:
+      typeof raw.enhancedFocus === 'boolean'
+        ? raw.enhancedFocus
+        : DEFAULT_PREFERENCES.enhancedFocus,
+    defaultSpeechRate,
+  };
+}
+
+function validateActivity(raw: unknown): ActivityEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const valid: ActivityEntry[] = [];
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    if (
+      typeof item.id !== 'string' ||
+      !item.id ||
+      typeof item.tool !== 'string' ||
+      !(VALID_TOOLS as readonly string[]).includes(item.tool) ||
+      typeof item.title !== 'string' ||
+      typeof item.timestamp !== 'string'
+    ) {
+      continue;
+    }
+    valid.push({
+      id: item.id,
+      tool: item.tool as ToolKey,
+      title: item.title.slice(0, 80),
+      timestamp: item.timestamp,
+    });
+    if (valid.length >= 20) break;
+  }
+  return valid;
+}
+
+function validateUsageCounts(raw: unknown): UsageCounts {
+  if (!isRecord(raw)) return EMPTY_COUNTS;
+  const toCount = (value: unknown) =>
+    typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
+
+  return {
+    image: toCount(raw.image),
+    reader: toCount(raw.reader),
+    captions: toCount(raw.captions),
+    assistant: toCount(raw.assistant),
+  };
+}
+
+function readJson<T>(key: string, fallback: T, validate?: (value: unknown) => T): T {
   try {
     const raw = window.localStorage.getItem(key);
     if (!raw) return fallback;
-    return JSON.parse(raw) as T;
+    const parsed: unknown = JSON.parse(raw);
+    return validate ? validate(parsed) : (parsed as T);
   } catch {
     return fallback;
   }
+}
+
+export interface NotifyOptions {
+  key?: string;
+  visual?: boolean;
+  durationMs?: number;
 }
 
 interface AccessibilityContextValue {
@@ -52,8 +145,13 @@ interface AccessibilityContextValue {
   activeDocumentContext: ActiveDocumentContext | null;
   setActiveDocumentContext: (ctx: ActiveDocumentContext | null) => void;
   toasts: ToastNotice[];
-  notify: (message: string, tone?: 'info' | 'success' | 'error') => void;
+  notify: (
+    message: string,
+    tone?: 'info' | 'success' | 'error',
+    options?: NotifyOptions,
+  ) => void;
   dismissToast: (id: string) => void;
+  clearToasts: () => void;
   liveMessage: string;
   announce: (message: string) => void;
 }
@@ -61,19 +159,17 @@ interface AccessibilityContextValue {
 const AccessibilityContext = createContext<AccessibilityContextValue | null>(null);
 
 export function AccessibilityProvider({children}: {children: React.ReactNode}) {
-  const [preferences, setPreferences] = useState<AccessibilityPreferences>(() => ({
-    ...DEFAULT_PREFERENCES,
-    ...readJson<Partial<AccessibilityPreferences>>(PREFS_KEY, {}),
-  }));
-
-  const [activity, setActivity] = useState<ActivityEntry[]>(() =>
-    readJson<ActivityEntry[]>(ACTIVITY_KEY, []).slice(0, 20),
+  const [preferences, setPreferences] = useState<AccessibilityPreferences>(() =>
+    readJson<AccessibilityPreferences>(PREFS_KEY, DEFAULT_PREFERENCES, validatePreferences),
   );
 
-  const [usageCounts, setUsageCounts] = useState<UsageCounts>(() => ({
-    ...EMPTY_COUNTS,
-    ...readJson<Partial<UsageCounts>>(COUNTS_KEY, {}),
-  }));
+  const [activity, setActivity] = useState<ActivityEntry[]>(() =>
+    readJson<ActivityEntry[]>(ACTIVITY_KEY, [], validateActivity),
+  );
+
+  const [usageCounts, setUsageCounts] = useState<UsageCounts>(() =>
+    readJson<UsageCounts>(COUNTS_KEY, EMPTY_COUNTS, validateUsageCounts),
+  );
 
   // Session-only memory: uploaded images and extracted document text are never persisted to localStorage.
   const [activeImageContext, setActiveImageContext] = useState<ActiveImageContext | null>(null);
@@ -81,6 +177,23 @@ export function AccessibilityProvider({children}: {children: React.ReactNode}) {
 
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
   const [liveMessage, setLiveMessage] = useState<string>('');
+
+  const toastTimersRef = useRef<Map<string, number>>(new Map());
+  const toastKeysRef = useRef<Map<string, string>>(new Map());
+  const announceTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    const keys = toastKeysRef.current;
+    return () => {
+      timers.forEach((timerId) => window.clearTimeout(timerId));
+      timers.clear();
+      keys.clear();
+      if (announceTimerRef.current !== null) {
+        window.clearTimeout(announceTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -104,7 +217,7 @@ export function AccessibilityProvider({children}: {children: React.ReactNode}) {
   }, [preferences]);
 
   const updatePreferences = useCallback((patch: Partial<AccessibilityPreferences>) => {
-    setPreferences((prev) => ({...prev, ...patch}));
+    setPreferences((prev) => validatePreferences({...prev, ...patch}));
   }, []);
 
   const resetPreferences = useCallback(() => {
@@ -153,22 +266,78 @@ export function AccessibilityProvider({children}: {children: React.ReactNode}) {
   }, []);
 
   const announce = useCallback((message: string) => {
+    if (announceTimerRef.current !== null) {
+      window.clearTimeout(announceTimerRef.current);
+    }
     setLiveMessage('');
-    window.setTimeout(() => setLiveMessage(message), 30);
+    announceTimerRef.current = window.setTimeout(() => {
+      setLiveMessage(message);
+      announceTimerRef.current = null;
+    }, 30);
   }, []);
 
   const dismissToast = useCallback((id: string) => {
+    const timer = toastTimersRef.current.get(id);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      toastTimersRef.current.delete(id);
+    }
+    toastKeysRef.current.forEach((value, key) => {
+      if (value === id) toastKeysRef.current.delete(key);
+    });
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
+  const clearToasts = useCallback(() => {
+    toastTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
+    toastTimersRef.current.clear();
+    toastKeysRef.current.clear();
+    setToasts([]);
+  }, []);
+
   const notify = useCallback(
-    (message: string, tone: 'info' | 'success' | 'error' = 'info') => {
-      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      setToasts((prev) => [...prev.slice(-2), {id, message, tone}]);
+    (
+      message: string,
+      tone: 'info' | 'success' | 'error' = 'info',
+      options?: NotifyOptions,
+    ) => {
       announce(message);
-      window.setTimeout(() => {
+
+      if (options?.visual === false) {
+        return;
+      }
+
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const key = options?.key;
+      const previousIdForKey = key ? toastKeysRef.current.get(key) : undefined;
+
+      if (previousIdForKey) {
+        const prevTimer = toastTimersRef.current.get(previousIdForKey);
+        if (prevTimer !== undefined) {
+          window.clearTimeout(prevTimer);
+          toastTimersRef.current.delete(previousIdForKey);
+        }
+      }
+
+      if (key) {
+        toastKeysRef.current.set(key, id);
+      }
+
+      setToasts((prev) => {
+        const filtered = previousIdForKey ? prev.filter((t) => t.id !== previousIdForKey) : prev;
+        return [...filtered.slice(-2), {id, message, tone}];
+      });
+
+      const duration = options?.durationMs ?? (tone === 'error' ? 5000 : 2800);
+      const timerId = window.setTimeout(() => {
+        toastTimersRef.current.delete(id);
+        if (key && toastKeysRef.current.get(key) === id) {
+          toastKeysRef.current.delete(key);
+        }
         setToasts((prev) => prev.filter((t) => t.id !== id));
-      }, tone === 'error' ? 5500 : 3500);
+      }, duration);
+
+      toastTimersRef.current.set(id, timerId);
     },
     [announce],
   );
@@ -190,6 +359,7 @@ export function AccessibilityProvider({children}: {children: React.ReactNode}) {
         toasts,
         notify,
         dismissToast,
+        clearToasts,
         liveMessage,
         announce,
       }}
