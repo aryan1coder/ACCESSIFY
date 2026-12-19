@@ -12,6 +12,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import {ToggleSwitch} from '../components/GlassUI';
+import {InstallPrompt} from '../components/InstallPrompt';
 import {WorkspaceLayout} from '../components/WorkspaceLayout';
 import {TOOL_META} from '../constants';
 import {useAccessibility} from '../context/AccessibilityContext';
@@ -68,6 +69,8 @@ export function DashboardPage({onNavigate}: DashboardPageProps) {
         </button>
       }
     >
+      <InstallPrompt />
+
       {/* Active Session Context — prominent banner only when media/document is loaded */}
       {hasContext ? (
         <section
