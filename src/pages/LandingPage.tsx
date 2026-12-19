@@ -4,6 +4,7 @@ import {
   ArrowRight,
   BookOpen,
   Captions,
+  Ear,
   Eye,
   Keyboard,
   Menu,
@@ -16,7 +17,7 @@ import {
 } from 'lucide-react';
 import {HERO_IMAGE, SAMPLE_IMAGES, TOOL_META} from '../constants';
 import {useAccessibility} from '../context/AccessibilityContext';
-import type {PageId, ToolKey} from '../types';
+import type {AccessibilityProfile, PageId, ToolKey} from '../types';
 
 interface LandingPageProps {
   onNavigate: (page: PageId) => void;
@@ -34,6 +35,32 @@ const STUDIO_ORDER: Array<{
   {key: 'assistant', index: '04', cta: 'Open AI Assistant', icon: MessageSquareText},
 ];
 
+const LANDING_PROFILES: Array<{
+  id: AccessibilityProfile;
+  label: string;
+  announcement: string;
+  icon: typeof Accessibility;
+}> = [
+  {
+    id: 'general',
+    label: 'General',
+    announcement: 'Switched to General Accessibility profile.',
+    icon: Accessibility,
+  },
+  {
+    id: 'blind',
+    label: 'Blind & Low Vision',
+    announcement: 'Switched to Blind & Low Vision profile.',
+    icon: Eye,
+  },
+  {
+    id: 'deaf',
+    label: 'Deaf & Hard of Hearing',
+    announcement: 'Switched to Deaf & Hard of Hearing profile.',
+    icon: Ear,
+  },
+];
+
 export function LandingPage({onNavigate}: LandingPageProps) {
   const {preferences, updatePreferences, notify} = useAccessibility();
   const [heroError, setHeroError] = useState(false);
@@ -45,6 +72,7 @@ export function LandingPage({onNavigate}: LandingPageProps) {
   const wasOpenRef = useRef(false);
 
   const isDark = preferences.theme === 'dark';
+  const activeProfile: AccessibilityProfile = preferences.profile ?? 'general';
 
   useEffect(() => {
     if (mobileNavOpen) {
@@ -68,6 +96,11 @@ export function LandingPage({onNavigate}: LandingPageProps) {
     const next = isDark ? 'light' : 'dark';
     updatePreferences({theme: next});
     notify(`Switched to ${next} theme.`);
+  };
+
+  const handleProfileSelect = (nextProfile: AccessibilityProfile, announcement: string) => {
+    updatePreferences({profile: nextProfile});
+    notify(announcement, 'info', {key: 'profile'});
   };
 
   return (
@@ -212,6 +245,16 @@ export function LandingPage({onNavigate}: LandingPageProps) {
               type="button"
               onClick={() => {
                 setMobileNavOpen(false);
+                onNavigate('profiles');
+              }}
+              className="flex w-full min-h-[44px] items-center rounded-[12px] px-3 text-left text-sm font-medium text-[var(--ink)] hover:bg-[var(--surface-subtle)]/80"
+            >
+              Profiles &amp; Language
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMobileNavOpen(false);
                 onNavigate('settings');
               }}
               className="flex w-full min-h-[44px] items-center rounded-[12px] px-3 text-left text-sm font-medium text-[var(--ink)] hover:bg-[var(--surface-subtle)]/80"
@@ -253,22 +296,113 @@ export function LandingPage({onNavigate}: LandingPageProps) {
                 speech, and ask questions in plain language.
               </p>
 
-              <div className="mt-8 flex flex-wrap items-center gap-3.5">
-                <button
-                  type="button"
-                  onClick={() => onNavigate('dashboard')}
-                  className="inline-flex min-h-[48px] items-center gap-2 rounded-[14px] glass-btn-primary hc-primary px-6 py-3 text-sm font-semibold whitespace-nowrap"
+              {/* Profile Switcher on Landing Page */}
+              <div className="mt-6 max-w-xl">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                  <span
+                    id="landing-profile-label"
+                    className="text-xs font-semibold uppercase tracking-wider text-[var(--ink-subtle)]"
+                  >
+                    Experience Profile
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('profiles')}
+                    className="inline-flex min-h-[32px] items-center gap-1 text-xs font-semibold text-[var(--accent)] hover:underline whitespace-nowrap"
+                  >
+                    <span>Profiles &amp; Language</span>
+                    <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+
+                <div
+                  role="group"
+                  aria-labelledby="landing-profile-label"
+                  className="hc-border grid grid-cols-1 sm:grid-cols-3 gap-1.5 rounded-[16px] border border-[var(--border)] bg-[var(--surface-subtle)] p-1.5"
                 >
-                  <span>Explore ACCESSIFY</span>
-                  <ArrowRight className="h-4 w-4" aria-hidden="true" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onNavigate('image')}
-                  className="inline-flex min-h-[48px] items-center gap-2 rounded-[14px] glass-btn-secondary px-6 py-3 text-sm font-semibold whitespace-nowrap"
-                >
-                  <span>Open Vision Assistant</span>
-                </button>
+                  {LANDING_PROFILES.map((profileOption) => {
+                    const Icon = profileOption.icon;
+                    const selected = activeProfile === profileOption.id;
+                    return (
+                      <button
+                        key={profileOption.id}
+                        type="button"
+                        aria-pressed={selected}
+                        onClick={() =>
+                          handleProfileSelect(profileOption.id, profileOption.announcement)
+                        }
+                        className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-[12px] px-3 py-2 text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap ${
+                          selected
+                            ? 'glass-btn-primary hc-primary shadow-sm'
+                            : 'text-[var(--ink-muted)] hover:bg-[var(--surface)]/80 hover:text-[var(--ink)]'
+                        }`}
+                      >
+                        <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                        <span>{profileOption.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="mt-7 flex flex-wrap items-center gap-3.5">
+                {activeProfile === 'blind' ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('blind')}
+                      className="inline-flex min-h-[48px] items-center gap-2 rounded-[14px] glass-btn-primary hc-primary px-6 py-3 text-sm font-semibold whitespace-nowrap"
+                    >
+                      <Eye className="h-4 w-4" aria-hidden="true" />
+                      <span>Open Blind Mode</span>
+                      <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('dashboard')}
+                      className="inline-flex min-h-[48px] items-center gap-2 rounded-[14px] glass-btn-secondary px-6 py-3 text-sm font-semibold whitespace-nowrap"
+                    >
+                      <span>Open Workspace</span>
+                    </button>
+                  </>
+                ) : activeProfile === 'deaf' ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('deaf')}
+                      className="inline-flex min-h-[48px] items-center gap-2 rounded-[14px] glass-btn-primary hc-primary px-6 py-3 text-sm font-semibold whitespace-nowrap"
+                    >
+                      <Ear className="h-4 w-4" aria-hidden="true" />
+                      <span>Open Deaf Mode</span>
+                      <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('dashboard')}
+                      className="inline-flex min-h-[48px] items-center gap-2 rounded-[14px] glass-btn-secondary px-6 py-3 text-sm font-semibold whitespace-nowrap"
+                    >
+                      <span>Open Workspace</span>
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('dashboard')}
+                      className="inline-flex min-h-[48px] items-center gap-2 rounded-[14px] glass-btn-primary hc-primary px-6 py-3 text-sm font-semibold whitespace-nowrap"
+                    >
+                      <span>Explore ACCESSIFY</span>
+                      <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('image')}
+                      className="inline-flex min-h-[48px] items-center gap-2 rounded-[14px] glass-btn-secondary px-6 py-3 text-sm font-semibold whitespace-nowrap"
+                    >
+                      <span>Open Vision Assistant</span>
+                    </button>
+                  </>
+                )}
               </div>
 
               <div

@@ -1,12 +1,16 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
 
-export type RecognitionStatus = 'idle' | 'listening';
+export type RecognitionStatus = 'idle' | 'initializing' | 'listening';
 
 export interface StartRecognitionOptions {
   lang?: string;
   continuous?: boolean;
+  maxRestarts?: number;
+  onStart?: () => void;
   onFinal?: (text: string) => void;
   onInterim?: (text: string) => void;
+  onError?: (code: string, message: string | null) => void;
+  onEnd?: (willRestart: boolean) => void;
 }
 
 interface SpeechRecognitionAlternativeLike {
@@ -48,7 +52,7 @@ interface SpeechRecognitionInstance extends EventTarget {
 
 type SpeechRecognitionConstructor = new () => SpeechRecognitionInstance;
 
-function getSpeechRecognitionConstructor(): SpeechRecognitionConstructor | null {
+export function getSpeechRecognitionConstructor(): SpeechRecognitionConstructor | null {
   if (typeof window === 'undefined') return null;
   const win = window as unknown as {
     SpeechRecognition?: SpeechRecognitionConstructor;
@@ -57,7 +61,13 @@ function getSpeechRecognitionConstructor(): SpeechRecognitionConstructor | null 
   return win.SpeechRecognition ?? win.webkitSpeechRecognition ?? null;
 }
 
-const FATAL_ERRORS = new Set(['not-allowed', 'service-not-allowed', 'audio-capture', 'bad-grammar']);
+const FATAL_ERRORS = new Set([
+  'not-allowed',
+  'service-not-allowed',
+  'audio-capture',
+  'bad-grammar',
+  'language-not-supported',
+]);
 
 function formatRecognitionError(code: string): string | null {
   switch (code) {
@@ -70,6 +80,8 @@ function formatRecognitionError(code: string): string | null {
       return 'Speech recognition lost its network connection. Check your connection and try again.';
     case 'no-speech':
       return 'No speech was detected. Try speaking closer to your microphone.';
+    case 'language-not-supported':
+      return 'Selected speech language is not supported in this browser. Switching or trying English may help.';
     case 'aborted':
       return null;
     default:
@@ -90,15 +102,27 @@ export function useSpeechRecognition() {
   const shouldRestartRef = useRef<boolean>(false);
   const statusRef = useRef<RecognitionStatus>('idle');
   const restartTimerRef = useRef<number | null>(null);
+  const startDelayTimerRef = useRef<number | null>(null);
+  const consecutiveRestartsRef = useRef<number>(0);
+  const maxRestartsRef = useRef<number>(4);
+  const sessionTokenRef = useRef<number>(0);
+
   const callbacksRef = useRef<{
+    onStart?: () => void;
     onFinal?: (text: string) => void;
     onInterim?: (text: string) => void;
+    onError?: (code: string, message: string | null) => void;
+    onEnd?: (willRestart: boolean) => void;
   }>({});
 
-  const clearRestartTimer = useCallback(() => {
+  const clearTimers = useCallback(() => {
     if (restartTimerRef.current !== null) {
       window.clearTimeout(restartTimerRef.current);
       restartTimerRef.current = null;
+    }
+    if (startDelayTimerRef.current !== null) {
+      window.clearTimeout(startDelayTimerRef.current);
+      startDelayTimerRef.current = null;
     }
   }, []);
 
@@ -120,9 +144,11 @@ export function useSpeechRecognition() {
   }, []);
 
   const stop = useCallback(() => {
+    sessionTokenRef.current += 1;
     manualStopRef.current = true;
     shouldRestartRef.current = false;
-    clearRestartTimer();
+    consecutiveRestartsRef.current = 0;
+    clearTimers();
 
     const instance = recognitionRef.current;
     recognitionRef.current = null;
@@ -134,7 +160,11 @@ export function useSpeechRecognition() {
       try {
         instance.stop();
       } catch {
-        // Ignore stop errors if recognition was already ended
+        try {
+          instance.abort();
+        } catch {
+          // Ignore stop/abort errors if recognition already ended
+        }
       }
     }
 
@@ -143,17 +173,23 @@ export function useSpeechRecognition() {
       setStatus('idle');
       setInterimText('');
     }
-  }, [clearRestartTimer]);
+  }, [clearTimers]);
 
   const start = useCallback(
     (options?: StartRecognitionOptions) => {
       const Ctor = getSpeechRecognitionConstructor();
       if (!Ctor) {
-        setError('Voice recognition is not supported in this browser.');
+        const msg = 'Voice recognition is not supported in this browser.';
+        setError(msg);
+        options?.onError?.('unsupported', msg);
         return;
       }
 
-      clearRestartTimer();
+      const myToken = sessionTokenRef.current + 1;
+      sessionTokenRef.current = myToken;
+      clearTimers();
+
+      const hadActiveInstance = recognitionRef.current !== null;
       if (recognitionRef.current) {
         teardownInstance(recognitionRef.current);
         recognitionRef.current = null;
@@ -161,150 +197,188 @@ export function useSpeechRecognition() {
 
       const continuous = options?.continuous ?? false;
       continuousRef.current = continuous;
+      maxRestartsRef.current = Math.max(0, options?.maxRestarts ?? 4);
+      consecutiveRestartsRef.current = 0;
       manualStopRef.current = false;
       shouldRestartRef.current = continuous;
       callbacksRef.current = {
+        onStart: options?.onStart,
         onFinal: options?.onFinal,
         onInterim: options?.onInterim,
+        onError: options?.onError,
+        onEnd: options?.onEnd,
       };
 
       setError(null);
       setInterimText('');
+      statusRef.current = 'initializing';
+      setStatus('initializing');
 
-      const instance = new Ctor();
-      instance.lang = options?.lang || 'en-US';
-      instance.continuous = continuous;
-      instance.interimResults = true;
-      instance.maxAlternatives = 1;
+      const launchInstance = () => {
+        if (!mountedRef.current || sessionTokenRef.current !== myToken || manualStopRef.current) {
+          return;
+        }
 
-      instance.onstart = () => {
-        if (!mountedRef.current || recognitionRef.current !== instance) return;
-        statusRef.current = 'listening';
-        setStatus('listening');
-      };
+        const instance = new Ctor();
+        instance.lang = options?.lang || 'en-US';
+        instance.continuous = continuous;
+        instance.interimResults = true;
+        instance.maxAlternatives = 1;
 
-      instance.onresult = (event) => {
-        if (!mountedRef.current || recognitionRef.current !== instance) return;
-        let interim = '';
-        let finalChunk = '';
+        instance.onstart = () => {
+          if (!mountedRef.current || recognitionRef.current !== instance) return;
+          statusRef.current = 'listening';
+          setStatus('listening');
+          callbacksRef.current.onStart?.();
+        };
 
-        for (let i = event.resultIndex; i < event.results.length; i++) {
-          const result = event.results[i];
-          const transcript = result[0]?.transcript ?? '';
-          if (result.isFinal) {
-            finalChunk += transcript;
-          } else {
-            interim += transcript;
+        instance.onresult = (event) => {
+          if (!mountedRef.current || recognitionRef.current !== instance) return;
+          consecutiveRestartsRef.current = 0;
+          let interim = '';
+          let finalChunk = '';
+
+          for (let i = event.resultIndex; i < event.results.length; i++) {
+            const result = event.results[i];
+            const transcript = result[0]?.transcript ?? '';
+            if (result.isFinal) {
+              finalChunk += transcript;
+            } else {
+              interim += transcript;
+            }
           }
-        }
 
-        const trimmedInterim = interim.trim();
-        setInterimText(trimmedInterim);
-        callbacksRef.current.onInterim?.(trimmedInterim);
+          const trimmedInterim = interim.trim();
+          setInterimText(trimmedInterim);
+          if (trimmedInterim) {
+            callbacksRef.current.onInterim?.(trimmedInterim);
+          }
 
-        const trimmedFinal = finalChunk.trim();
-        if (trimmedFinal) {
-          callbacksRef.current.onFinal?.(trimmedFinal);
-          setInterimText('');
-        }
-      };
+          const trimmedFinal = finalChunk.trim();
+          if (trimmedFinal) {
+            callbacksRef.current.onFinal?.(trimmedFinal);
+            setInterimText('');
+          }
+        };
 
-      instance.onerror = (event) => {
-        if (!mountedRef.current || recognitionRef.current !== instance) return;
-        const message = formatRecognitionError(event.error);
+        instance.onerror = (event) => {
+          if (!mountedRef.current || recognitionRef.current !== instance) return;
+          const message = formatRecognitionError(event.error);
 
-        if (FATAL_ERRORS.has(event.error)) {
-          shouldRestartRef.current = false;
-          manualStopRef.current = true;
-          if (message) setError(message);
+          if (FATAL_ERRORS.has(event.error)) {
+            shouldRestartRef.current = false;
+            manualStopRef.current = true;
+            if (message) setError(message);
+            statusRef.current = 'idle';
+            setStatus('idle');
+            setInterimText('');
+            callbacksRef.current.onError?.(event.error, message);
+            return;
+          }
+
+          if (event.error === 'no-speech') {
+            if (!continuousRef.current && message) {
+              setError(message);
+            }
+            callbacksRef.current.onError?.(event.error, message);
+            return;
+          }
+
+          if (event.error === 'network') {
+            shouldRestartRef.current = false;
+            if (message) setError(message);
+            callbacksRef.current.onError?.(event.error, message);
+            return;
+          }
+
+          if (message) {
+            setError(message);
+          }
+          callbacksRef.current.onError?.(event.error, message);
+        };
+
+        instance.onend = () => {
+          if (!mountedRef.current || recognitionRef.current !== instance) return;
+
+          const canAutoRestart =
+            !manualStopRef.current &&
+            continuousRef.current &&
+            shouldRestartRef.current &&
+            consecutiveRestartsRef.current < maxRestartsRef.current;
+
+          if (canAutoRestart) {
+            consecutiveRestartsRef.current += 1;
+            callbacksRef.current.onEnd?.(true);
+            statusRef.current = 'initializing';
+            setStatus('initializing');
+            restartTimerRef.current = window.setTimeout(() => {
+              if (
+                !mountedRef.current ||
+                manualStopRef.current ||
+                !shouldRestartRef.current ||
+                recognitionRef.current !== instance ||
+                sessionTokenRef.current !== myToken
+              ) {
+                return;
+              }
+              try {
+                instance.start();
+              } catch {
+                recognitionRef.current = null;
+                statusRef.current = 'idle';
+                if (mountedRef.current) {
+                  setStatus('idle');
+                  setInterimText('');
+                  callbacksRef.current.onEnd?.(false);
+                }
+              }
+            }, 220);
+            return;
+          }
+
+          recognitionRef.current = null;
           statusRef.current = 'idle';
           setStatus('idle');
           setInterimText('');
-          return;
-        }
+          callbacksRef.current.onEnd?.(false);
+        };
 
-        if (event.error === 'no-speech') {
-          if (!continuousRef.current && message) {
-            setError(message);
-          }
-          return;
-        }
-
-        if (event.error === 'network' && message) {
-          shouldRestartRef.current = false;
-          setError(message);
-          return;
-        }
-
-        if (message) {
-          setError(message);
+        recognitionRef.current = instance;
+        try {
+          // Wait for instance.onstart before marking status as 'listening'
+          instance.start();
+        } catch {
+          recognitionRef.current = null;
+          statusRef.current = 'idle';
+          setStatus('idle');
+          const msg = 'Unable to start voice recognition. Please try again.';
+          setError(msg);
+          callbacksRef.current.onError?.('start-failed', msg);
         }
       };
 
-      instance.onend = () => {
-        if (!mountedRef.current || recognitionRef.current !== instance) return;
-
-        if (
-          !manualStopRef.current &&
-          continuousRef.current &&
-          shouldRestartRef.current &&
-          statusRef.current === 'listening'
-        ) {
-          clearRestartTimer();
-          restartTimerRef.current = window.setTimeout(() => {
-            if (
-              !mountedRef.current ||
-              manualStopRef.current ||
-              !shouldRestartRef.current ||
-              recognitionRef.current !== instance
-            ) {
-              return;
-            }
-            try {
-              instance.start();
-            } catch {
-              statusRef.current = 'idle';
-              if (mountedRef.current) {
-                setStatus('idle');
-                setInterimText('');
-              }
-            }
-          }, 150);
-          return;
-        }
-
-        recognitionRef.current = null;
-        statusRef.current = 'idle';
-        setStatus('idle');
-        setInterimText('');
-      };
-
-      recognitionRef.current = instance;
-      try {
-        instance.start();
-        statusRef.current = 'listening';
-        setStatus('listening');
-      } catch {
-        recognitionRef.current = null;
-        statusRef.current = 'idle';
-        setStatus('idle');
-        setError('Unable to start voice recognition. Please try again.');
+      if (hadActiveInstance) {
+        // Brief audio-session release window prevents Chromium abort/not-allowed race conditions
+        startDelayTimerRef.current = window.setTimeout(launchInstance, 90);
+      } else {
+        launchInstance();
       }
     },
-    [clearRestartTimer, teardownInstance],
+    [clearTimers, teardownInstance],
   );
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      sessionTokenRef.current += 1;
       manualStopRef.current = true;
       shouldRestartRef.current = false;
-      clearRestartTimer();
+      clearTimers();
       teardownInstance(recognitionRef.current);
       recognitionRef.current = null;
     };
-  }, [clearRestartTimer, teardownInstance]);
+  }, [clearTimers, teardownInstance]);
 
   return {
     isSupported,

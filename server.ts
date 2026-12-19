@@ -922,7 +922,8 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    const {imageBase64, mimeType, previousSummary, recentObjects, detailLevel} = req.body ?? {};
+    const {imageBase64, mimeType, previousSummary, recentObjects, detailLevel, language} =
+      req.body ?? {};
     if (typeof imageBase64 !== 'string' || imageBase64.trim().length === 0) {
       res.status(400).json({error: 'Please provide a camera frame to inspect.'});
       return;
@@ -946,6 +947,7 @@ export function createApiApp(): express.Express {
           .slice(0, 12)
       : [];
     const safeDetailLevel: 'brief' | 'detailed' = detailLevel === 'detailed' ? 'detailed' : 'brief';
+    const isHindi = language === 'hi' || language === 'hi-IN';
 
     try {
       const contextLines: string[] = [];
@@ -960,8 +962,15 @@ export function createApiApp(): express.Express {
           ? 'Detail preference: detailed (up to 2 concise spoken sentences).'
           : 'Detail preference: brief (1 concise natural spoken sentence).',
       );
+      if (isHindi) {
+        contextLines.push(
+          'Language preference: Respond in simple, natural conversational Hindi (Devanagari script) suitable for hi-IN text-to-speech. Keep summary short and clear.',
+        );
+      }
       contextLines.push(
-        'Compare the current frame against the prior context. Focus on newly observed objects, text, or meaningful scene changes. If unchanged, set hasMeaningfulChange to false, shouldSpeak to false, and summary to "No significant change visible."',
+        isHindi
+          ? 'Compare the current frame against the prior context. Focus on newly observed objects, text, or meaningful scene changes. If unchanged, set hasMeaningfulChange to false, shouldSpeak to false, and summary to "कोई बड़ा बदलाव नहीं दिख रहा है।"'
+          : 'Compare the current frame against the prior context. Focus on newly observed objects, text, or meaningful scene changes. If unchanged, set hasMeaningfulChange to false, shouldSpeak to false, and summary to "No significant change visible."',
       );
 
       const {interaction} = await createInteractionWithFallback(
@@ -1069,7 +1078,9 @@ export function createApiApp(): express.Express {
       extractedText,
       history,
       simpleLanguage,
+      language,
     } = req.body ?? {};
+    const isHindi = language === 'hi' || language === 'hi-IN';
 
     if (typeof question !== 'string' || question.trim().length === 0) {
       res.status(400).json({error: 'Please enter a question about the image or scene.'});
@@ -1136,6 +1147,9 @@ export function createApiApp(): express.Express {
       const styleInstruction = simpleLanguage
         ? 'Use plain, everyday language with short sentences suitable for immediate audio playback.'
         : 'Answer clearly and concisely so the response works smoothly for both reading and speech playback.';
+      const languageInstruction = isHindi
+        ? ' Respond in simple, clear conversational Hindi (Devanagari script) suitable for Hindi voice playback, unless the user explicitly asks in English.'
+        : '';
 
       const contextParts: string[] = [];
       if (safeSceneSummary) {
@@ -1167,6 +1181,7 @@ export function createApiApp(): express.Express {
           system_instruction:
             'You answer follow-up visual questions for blind and low-vision users strictly from the provided image and/or scene context. ' +
             styleInstruction +
+            languageInstruction +
             ' If a detail is not visible or not supported by the provided context, say so honestly and record what is missing in uncertainty. ' +
             VISION_SAFETY_INSTRUCTIONS,
           input: inputBlocks,
