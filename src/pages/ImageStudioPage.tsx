@@ -31,10 +31,9 @@ import type {ImageAnalysisResult, PageId, VisionMode} from '../types';
 import {
   copyToClipboard,
   downloadTextFile,
-  fileToDataUrl,
-  urlToDataUrl,
   validateImageFile,
 } from '../utils/fileHelpers';
+import {formatBytes, optimizeImageFile, optimizeImageUrl} from '../utils/imageOptimizer';
 
 interface ImageStudioPageProps {
   onNavigate: (page: PageId) => void;
@@ -286,8 +285,12 @@ export function ImageStudioPage({onNavigate}: ImageStudioPageProps) {
     }
 
     try {
-      const dataUrl = await fileToDataUrl(file);
-      const next = {fileName: file.name, mimeType: file.type, dataUrl};
+      const optimized = await optimizeImageFile(file);
+      const next = {
+        fileName: file.name.replace(/\.[^.]+$/, '') + '.jpg',
+        mimeType: optimized.mimeType,
+        dataUrl: optimized.dataUrl,
+      };
       setSelectedFile(next);
       setSelectedSource('upload');
       setResult(null);
@@ -300,9 +303,12 @@ export function ImageStudioPage({onNavigate}: ImageStudioPageProps) {
         previewUrl: next.dataUrl,
         analysis: null,
       });
-      notify('Image loaded. Select Analyze Photo when ready.', 'info');
+      notify(
+        `Image ready (${formatBytes(optimized.originalBytes)} → ${formatBytes(optimized.optimizedBytes)}). Select Analyze Photo when ready.`,
+        'info',
+      );
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Could not read the selected image.';
+      const message = err instanceof Error ? err.message : 'Could not optimize the selected image.';
       setError(message);
       notify(message, 'error');
     }
@@ -315,8 +321,12 @@ export function ImageStudioPage({onNavigate}: ImageStudioPageProps) {
     resetQa();
     setLoadingSample(true);
     try {
-      const {dataUrl, mimeType} = await urlToDataUrl(sample.url);
-      const next = {fileName: sample.fileName, mimeType, dataUrl};
+      const optimized = await optimizeImageUrl(sample.url);
+      const next = {
+        fileName: sample.fileName,
+        mimeType: optimized.mimeType,
+        dataUrl: optimized.dataUrl,
+      };
       setSelectedFile(next);
       setSelectedSource('upload');
       setActiveImageContext({
@@ -326,7 +336,7 @@ export function ImageStudioPage({onNavigate}: ImageStudioPageProps) {
         previewUrl: next.dataUrl,
         analysis: null,
       });
-      notify('Sample loaded. Select Analyze Photo when ready.', 'info');
+      notify('Sample loaded and optimized. Select Analyze Photo when ready.', 'info');
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to load sample image.';
       setError(message);

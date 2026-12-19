@@ -1,6 +1,6 @@
 const ALLOWED_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp'];
-const MAX_IMAGE_SIZE = 8 * 1024 * 1024;
-const MAX_DOC_SIZE = 10 * 1024 * 1024;
+const MAX_IMAGE_SIZE = 12 * 1024 * 1024;
+const MAX_DOC_SIZE = 3 * 1024 * 1024;
 
 export function validateImageFile(file: File): string | null {
   if (!ALLOWED_IMAGE_TYPES.includes(file.type.toLowerCase())) {
@@ -10,7 +10,7 @@ export function validateImageFile(file: File): string | null {
     return 'This image file appears to be empty.';
   }
   if (file.size > MAX_IMAGE_SIZE) {
-    return 'Image size exceeds 8 MB. Please select a smaller image.';
+    return 'Image size exceeds 12 MB. Please select a smaller image.';
   }
   return null;
 }
@@ -31,7 +31,7 @@ export function validateDocumentFile(file: File): {error: string | null; kind: '
     return {error: 'This document file appears to be empty.', kind: null};
   }
   if (file.size > MAX_DOC_SIZE) {
-    return {error: 'Document size exceeds 10 MB. Please choose a smaller file.', kind: null};
+    return {error: 'Document size exceeds 3 MB (Vercel serverless upload limit). Please choose a smaller file.', kind: null};
   }
 
   return {error: null, kind: isPdf ? 'pdf' : isMd ? 'md' : 'txt'};

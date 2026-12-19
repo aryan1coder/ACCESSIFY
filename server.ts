@@ -14,9 +14,9 @@ const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
 const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
-const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 3 * 1024 * 1024;
 const MAX_LIVE_FRAME_BYTES = 2 * 1024 * 1024;
-const MAX_PDF_BYTES = 10 * 1024 * 1024;
+const MAX_PDF_BYTES = 3 * 1024 * 1024;
 const MAX_IMAGE_DIMENSION = 8192;
 const MAX_QUESTION_LEN = 1000;
 const MODEL_NAME = (process.env.GEMINI_MODEL || '').trim() || 'gemini-helium';

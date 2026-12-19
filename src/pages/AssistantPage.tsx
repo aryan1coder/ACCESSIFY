@@ -124,14 +124,18 @@ export function AssistantPage({onNavigate}: AssistantPageProps) {
         headers: {'Content-Type': 'application/json'},
         signal: controller.signal,
         body: JSON.stringify({
-          messages: nextHistory.map((m) => ({role: m.role, content: m.content})),
+          messages: nextHistory
+            .slice(-12)
+            .map((m) => ({role: m.role, content: m.content.slice(0, 2000)})),
           simpleLanguage,
           imageContext:
             hasAttachedImage && activeImageContext
               ? {
                   fileName: activeImageContext.fileName,
                   mimeType: activeImageContext.mimeType,
-                  base64: activeImageContext.base64,
+                  ...(activeImageContext.base64.length <= 3_400_000
+                    ? {base64: activeImageContext.base64}
+                    : {}),
                   analysisSummary: activeImageContext.analysis?.shortDescription ?? '',
                 }
               : null,
@@ -139,7 +143,7 @@ export function AssistantPage({onNavigate}: AssistantPageProps) {
             hasAttachedDoc && activeDocumentContext
               ? {
                   title: activeDocumentContext.title,
-                  text: activeDocumentContext.text,
+                  text: activeDocumentContext.text.slice(0, 12000),
                 }
               : null,
         }),
