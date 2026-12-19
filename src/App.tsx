@@ -7,10 +7,13 @@ import {useCallback, useEffect, useState} from 'react';
 import {ToastRegion} from './components/ToastRegion';
 import {AccessibilityProvider, useAccessibility} from './context/AccessibilityContext';
 import {AssistantPage} from './pages/AssistantPage';
+import {BlindModePage} from './pages/BlindModePage';
 import {DashboardPage} from './pages/DashboardPage';
+import {DeafModePage} from './pages/DeafModePage';
 import {ImageStudioPage} from './pages/ImageStudioPage';
 import {LandingPage} from './pages/LandingPage';
 import {LiveCaptionsPage} from './pages/LiveCaptionsPage';
+import {ProfilesPage} from './pages/ProfilesPage';
 import {SettingsPage} from './pages/SettingsPage';
 import {TextReaderPage} from './pages/TextReaderPage';
 import type {PageId} from './types';
@@ -18,6 +21,9 @@ import type {PageId} from './types';
 const VALID_PAGES: PageId[] = [
   'landing',
   'dashboard',
+  'profiles',
+  'blind',
+  'deaf',
   'image',
   'reader',
   'captions',
@@ -117,6 +123,9 @@ function AccessifyShell() {
 
       {page === 'landing' && <LandingPage onNavigate={navigate} />}
       {page === 'dashboard' && <DashboardPage onNavigate={navigate} />}
+      {page === 'profiles' && <ProfilesPage onNavigate={navigate} />}
+      {page === 'blind' && <BlindModePage onNavigate={navigate} />}
+      {page === 'deaf' && <DeafModePage onNavigate={navigate} />}
       {page === 'image' && <ImageStudioPage onNavigate={navigate} />}
       {page === 'reader' && <TextReaderPage onNavigate={navigate} />}
       {page === 'captions' && <LiveCaptionsPage onNavigate={navigate} />}

@@ -1,6 +1,9 @@
 export type PageId =
   | 'landing'
   | 'dashboard'
+  | 'profiles'
+  | 'blind'
+  | 'deaf'
   | 'image'
   | 'reader'
   | 'captions'
@@ -9,6 +12,9 @@ export type PageId =
 
 export type ThemeMode = 'light' | 'dark' | 'high-contrast';
 export type FontScale = 'normal' | 'large' | 'xl';
+export type AccessibilityProfile = 'general' | 'blind' | 'deaf';
+export type AppLanguage = 'en' | 'hi';
+export type HapticIntensity = 'light' | 'medium' | 'strong';
 
 export interface AccessibilityPreferences {
   theme: ThemeMode;
@@ -17,6 +23,11 @@ export interface AccessibilityPreferences {
   reducedMotion: boolean;
   enhancedFocus: boolean;
   defaultSpeechRate: number;
+  profile?: AccessibilityProfile;
+  language?: AppLanguage;
+  hapticEnabled?: boolean;
+  hapticIntensity?: HapticIntensity;
+  hapticAudioFallback?: boolean;
 }
 
 export type ToolKey = 'image' | 'reader' | 'captions' | 'assistant';

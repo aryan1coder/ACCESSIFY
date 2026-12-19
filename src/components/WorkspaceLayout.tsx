@@ -12,6 +12,7 @@ import {
   Moon,
   Settings,
   Sun,
+  Users,
   X,
 } from 'lucide-react';
 import {useAccessibility} from '../context/AccessibilityContext';
@@ -32,6 +33,7 @@ const NAV_ITEMS: NavItem[] = [
   {id: 'captions', label: 'Live Captions', shortLabel: 'Captions', shortcut: 'Alt+4', icon: Captions},
   {id: 'assistant', label: 'AI Assistant', shortLabel: 'AI', shortcut: 'Alt+5', icon: MessageSquareText},
   {id: 'settings', label: 'Settings', shortcut: 'Alt+6', icon: Settings},
+  {id: 'profiles', label: 'Profiles', icon: Users},
 ];
 
 const MOBILE_BOTTOM_ITEMS: NavItem[] = NAV_ITEMS.slice(0, 5);

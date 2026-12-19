@@ -1,10 +1,13 @@
 import React, {createContext, useCallback, useContext, useEffect, useRef, useState} from 'react';
 import type {
   AccessibilityPreferences,
+  AccessibilityProfile,
   ActiveDocumentContext,
   ActiveImageContext,
   ActivityEntry,
+  AppLanguage,
   FontScale,
+  HapticIntensity,
   ThemeMode,
   ToastNotice,
   ToolKey,
@@ -17,6 +20,9 @@ const COUNTS_KEY = 'accessify_usage_counts_v1';
 
 const VALID_THEMES: readonly ThemeMode[] = ['light', 'dark', 'high-contrast'];
 const VALID_FONT_SCALES: readonly FontScale[] = ['normal', 'large', 'xl'];
+const VALID_PROFILES: readonly AccessibilityProfile[] = ['general', 'blind', 'deaf'];
+const VALID_LANGUAGES: readonly AppLanguage[] = ['en', 'hi'];
+const VALID_HAPTIC_INTENSITIES: readonly HapticIntensity[] = ['light', 'medium', 'strong'];
 const VALID_TOOLS: readonly ToolKey[] = ['image', 'reader', 'captions', 'assistant'];
 
 const DEFAULT_PREFERENCES: AccessibilityPreferences = {
@@ -26,6 +32,11 @@ const DEFAULT_PREFERENCES: AccessibilityPreferences = {
   reducedMotion: false,
   enhancedFocus: false,
   defaultSpeechRate: 1,
+  profile: 'general',
+  language: 'en',
+  hapticEnabled: true,
+  hapticIntensity: 'medium',
+  hapticAudioFallback: false,
 };
 
 const EMPTY_COUNTS: UsageCounts = {
@@ -59,6 +70,22 @@ function validatePreferences(raw: unknown): AccessibilityPreferences {
       ? Math.min(2, Math.max(0.5, rawRate))
       : DEFAULT_PREFERENCES.defaultSpeechRate;
 
+  const profile =
+    typeof raw.profile === 'string' && (VALID_PROFILES as readonly string[]).includes(raw.profile)
+      ? (raw.profile as AccessibilityProfile)
+      : DEFAULT_PREFERENCES.profile;
+
+  const language =
+    typeof raw.language === 'string' && (VALID_LANGUAGES as readonly string[]).includes(raw.language)
+      ? (raw.language as AppLanguage)
+      : DEFAULT_PREFERENCES.language;
+
+  const hapticIntensity =
+    typeof raw.hapticIntensity === 'string' &&
+    (VALID_HAPTIC_INTENSITIES as readonly string[]).includes(raw.hapticIntensity)
+      ? (raw.hapticIntensity as HapticIntensity)
+      : DEFAULT_PREFERENCES.hapticIntensity;
+
   return {
     theme,
     fontScale,
@@ -73,6 +100,17 @@ function validatePreferences(raw: unknown): AccessibilityPreferences {
         ? raw.enhancedFocus
         : DEFAULT_PREFERENCES.enhancedFocus,
     defaultSpeechRate,
+    profile,
+    language,
+    hapticEnabled:
+      typeof raw.hapticEnabled === 'boolean'
+        ? raw.hapticEnabled
+        : DEFAULT_PREFERENCES.hapticEnabled,
+    hapticIntensity,
+    hapticAudioFallback:
+      typeof raw.hapticAudioFallback === 'boolean'
+        ? raw.hapticAudioFallback
+        : DEFAULT_PREFERENCES.hapticAudioFallback,
   };
 }
 
