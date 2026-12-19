@@ -10,6 +10,7 @@ export type SpeechStatus = 'idle' | 'playing' | 'paused';
 export interface SpeakOptions {
   key?: string;
   rateOverride?: number;
+  volumeOverride?: number;
   lang?: string;
   onEnd?: () => void;
   onError?: (msg: string) => void;
@@ -22,6 +23,18 @@ function detectTextLang(text: string, fallback = 'en-US'): string {
   return fallback;
 }
 
+function scoreVoiceQuality(voice: SpeechSynthesisVoice): number {
+  let score = 0;
+  const name = voice.name.toLowerCase();
+  if (name.includes('natural') || name.includes('neural') || name.includes('enhanced') || name.includes('premium')) {
+    score += 4;
+  }
+  if (name.includes('google')) score += 3;
+  if (voice.localService) score += 2;
+  if (voice.default) score += 1;
+  return score;
+}
+
 function selectBestVoice(
   list: SpeechSynthesisVoice[],
   targetLang: string,
@@ -32,29 +45,46 @@ function selectBestVoice(
 
   const langLower = targetLang.toLowerCase();
   const baseLang = langLower.split('-')[0];
+  const pickBest = (candidates: SpeechSynthesisVoice[]) =>
+    candidates.length
+      ? [...candidates].sort((a, b) => scoreVoiceQuality(b) - scoreVoiceQuality(a))[0]
+      : undefined;
 
-  // If the text is Hindi and the user's selected voice is not Hindi, pick a Hindi voice when available.
+  // For Hindi Devanagari text, NEVER fall back to an English voice if a Hindi voice exists.
   if (isHindiText) {
     const manual = list.find((v) => v.voiceURI === preferredUri);
     if (manual && manual.lang.toLowerCase().startsWith('hi')) {
       return manual;
     }
     return (
-      list.find((v) => v.lang.toLowerCase() === 'hi-in') ||
-      list.find((v) => v.lang.toLowerCase().startsWith('hi')) ||
+      pickBest(list.filter((v) => v.lang.toLowerCase() === 'hi-in')) ||
+      pickBest(list.filter((v) => v.lang.toLowerCase().startsWith('hi'))) ||
       manual ||
-      list.find((v) => v.default) ||
+      pickBest(list.filter((v) => v.default)) ||
       list[0]
     );
   }
 
   const manual = list.find((v) => v.voiceURI === preferredUri);
-  if (manual) return manual;
+  if (manual && manual.lang.toLowerCase().startsWith(baseLang)) return manual;
+
+  // Prefer en-IN -> en-US for English when no matching manual voice is set.
+  if (baseLang === 'en') {
+    return (
+      pickBest(list.filter((v) => v.lang.toLowerCase() === 'en-in')) ||
+      pickBest(list.filter((v) => v.lang.toLowerCase() === 'en-us')) ||
+      pickBest(list.filter((v) => v.lang.toLowerCase().startsWith('en'))) ||
+      manual ||
+      pickBest(list.filter((v) => v.default)) ||
+      list[0]
+    );
+  }
 
   return (
-    list.find((v) => v.lang.toLowerCase() === langLower) ||
-    list.find((v) => v.lang.toLowerCase().startsWith(baseLang)) ||
-    list.find((v) => v.default) ||
+    pickBest(list.filter((v) => v.lang.toLowerCase() === langLower)) ||
+    pickBest(list.filter((v) => v.lang.toLowerCase().startsWith(baseLang))) ||
+    manual ||
+    pickBest(list.filter((v) => v.default)) ||
     list[0]
   );
 }
@@ -108,7 +138,7 @@ function splitIntoChunks(text: string, maxLen = 240): Array<{text: string; offse
   return chunks.length ? chunks : [{text, offset: 0}];
 }
 
-export function useSpeechSynthesis(defaultRate = 1) {
+export function useSpeechSynthesis(defaultRate = 1, defaultVolume = 1) {
   const supported =
     typeof window !== 'undefined' &&
     'speechSynthesis' in window &&
@@ -116,6 +146,7 @@ export function useSpeechSynthesis(defaultRate = 1) {
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
   const [selectedVoiceUri, setSelectedVoiceUri] = useState<string>('');
   const [rate, setRate] = useState<number>(defaultRate);
+  const [volume, setVolume] = useState<number>(Math.min(1, Math.max(0, defaultVolume)));
   const [status, setStatus] = useState<SpeechStatus>('idle');
   const [activeRange, setActiveRange] = useState<WordRange | null>(null);
   const [activeKey, setActiveKey] = useState<string | null>(null);
@@ -133,6 +164,10 @@ export function useSpeechSynthesis(defaultRate = 1) {
   useEffect(() => {
     setRate(defaultRate);
   }, [defaultRate]);
+
+  useEffect(() => {
+    setVolume(Math.min(1, Math.max(0, defaultVolume)));
+  }, [defaultVolume]);
 
   useEffect(() => {
     if (!supported) return;
@@ -236,6 +271,7 @@ export function useSpeechSynthesis(defaultRate = 1) {
         isHindi,
       );
       const safeRate = Math.min(2, Math.max(0.5, options?.rateOverride ?? rate));
+      const safeVolume = Math.min(1, Math.max(0, options?.volumeOverride ?? volume));
       const chunks = splitIntoChunks(text);
 
       const speakChunk = (index: number) => {
@@ -253,7 +289,7 @@ export function useSpeechSynthesis(defaultRate = 1) {
         const utterance = new SpeechSynthesisUtterance(chunk.text);
         utterance.rate = safeRate;
         utterance.pitch = 1;
-        utterance.volume = 1;
+        utterance.volume = safeVolume;
         utterance.lang = chosenVoice ? chosenVoice.lang : targetLang;
         if (chosenVoice) {
           utterance.voice = chosenVoice;
@@ -329,7 +365,7 @@ export function useSpeechSynthesis(defaultRate = 1) {
 
       speakChunk(0);
     },
-    [rate, selectedVoiceUri, supported],
+    [rate, selectedVoiceUri, supported, volume],
   );
 
   const repeat = useCallback(
@@ -353,13 +389,19 @@ export function useSpeechSynthesis(defaultRate = 1) {
     setStatus('playing');
   }, [status, supported]);
 
+  const selectedVoiceName =
+    voices.find((v) => v.voiceURI === selectedVoiceUri)?.name || '';
+
   return {
     supported,
     voices,
     selectedVoiceUri,
+    selectedVoiceName,
     setSelectedVoiceUri,
     rate,
     setRate,
+    volume,
+    setVolume,
     status,
     activeRange,
     activeKey,
