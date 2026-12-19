@@ -759,6 +759,155 @@ const VISION_QUESTION_SCHEMA = {
   required: ['answer', 'uncertainty'],
 };
 
+const FIND_OBJECT_SCHEMA = {
+  type: 'object',
+  properties: {
+    found: {
+      type: 'string',
+      enum: ['yes', 'no', 'uncertain'],
+      description:
+        'Set "yes" ONLY when clearly visible visual traits match the saved reference item; "uncertain" if partially visible or blurry; "no" if not visible.',
+    },
+    matchedObjectName: {type: 'string'},
+    approximatePosition: {
+      type: 'string',
+      description:
+        'Approximate position in the camera frame (e.g., "right side of the table, mid-frame") or empty string if not visible. Never claim exact distance.',
+    },
+    visualEvidence: {
+      type: 'string',
+      description: 'Concrete matching visual details (color, shape, label) or why it was not found.',
+    },
+    confidenceExplanation: {
+      type: 'string',
+      description: 'Honest explanation of certainty or visual limitations (lighting, angle, occlusion).',
+    },
+    suggestedNextAction: {
+      type: 'string',
+      description: 'Helpful next step such as panning slowly left/right or scanning a closer angle.',
+    },
+    spokenSummary: {
+      type: 'string',
+      description: 'Concise 1-2 sentence natural response ready for immediate spoken playback.',
+    },
+  },
+  required: [
+    'found',
+    'matchedObjectName',
+    'approximatePosition',
+    'visualEvidence',
+    'confidenceExplanation',
+    'suggestedNextAction',
+    'spokenSummary',
+  ],
+};
+
+const COMPARE_SCENES_SCHEMA = {
+  type: 'object',
+  properties: {
+    summary: {
+      type: 'string',
+      description: 'Concise 1-3 sentence overview comparing the Before and Now frames honestly.',
+    },
+    overallChangeLevel: {
+      type: 'string',
+      enum: ['none', 'minor', 'moderate', 'major'],
+    },
+    changes: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          kind: {
+            type: 'string',
+            enum: ['appeared', 'missing', 'moved', 'lighting', 'environment'],
+          },
+          description: {type: 'string'},
+          confidence: {type: 'string', enum: ['high', 'medium', 'low']},
+        },
+        required: ['kind', 'description', 'confidence'],
+      },
+    },
+    lightingChange: {
+      type: 'string',
+      description: 'Notable brightness/glare/shadow difference between frames, or empty string if similar.',
+    },
+    uncertainty: {
+      type: 'string',
+      description: 'Blur, framing shift, or camera angle difference that limits exact comparison.',
+    },
+  },
+  required: ['summary', 'overallChangeLevel', 'changes', 'lightingChange', 'uncertainty'],
+};
+
+const CONVERSATION_SUMMARY_SCHEMA = {
+  type: 'object',
+  properties: {
+    summary: {type: 'string'},
+    keyPoints: {type: 'array', items: {type: 'string'}},
+    actionItems: {type: 'array', items: {type: 'string'}},
+    topics: {type: 'array', items: {type: 'string'}},
+  },
+  required: ['summary', 'keyPoints', 'actionItems', 'topics'],
+};
+
+const EXPLAIN_DOCUMENT_SCHEMA = {
+  type: 'object',
+  properties: {
+    extractedText: {
+      type: 'string',
+      description: 'Accurate readable text extracted in natural reading order.',
+    },
+    summary: {
+      type: 'string',
+      description: 'Concise overview in the user preferred language.',
+    },
+    simpleEnglishExplanation: {
+      type: 'string',
+      description: 'Plain everyday English explanation easy to understand and read aloud.',
+    },
+    simpleHindiExplanation: {
+      type: 'string',
+      description: 'Simple conversational Hindi (Devanagari script) explanation easy to read aloud.',
+    },
+    keyInformation: {
+      type: 'array',
+      items: {type: 'string'},
+      description: 'Up to 8 important facts, amounts, names, dates, or instructions.',
+    },
+    warningsOrDeadlines: {
+      type: 'array',
+      items: {type: 'string'},
+      description: 'Important deadlines, warnings, or required actions found in the document.',
+    },
+  },
+  required: [
+    'extractedText',
+    'summary',
+    'simpleEnglishExplanation',
+    'simpleHindiExplanation',
+    'keyInformation',
+    'warningsOrDeadlines',
+  ],
+};
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs = 45_000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error('AI request timed out. Please try again.');
+      err.name = 'TimeoutError';
+      Object.assign(err, {status: 504});
+      reject(err);
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([promise, timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export function createApiApp(): express.Express {
   const app = express();
   app.use(express.json({limit: '14mb'}));
@@ -810,6 +959,16 @@ export function createApiApp(): express.Express {
     max: 15,
     label: 'document extraction',
   });
+  const findObjectLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 25,
+    label: 'object search',
+  });
+  const compareScenesLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 20,
+    label: 'scene comparison',
+  });
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
@@ -822,6 +981,10 @@ export function createApiApp(): express.Express {
         liveSceneGuide: true,
         visionQuestions: true,
         documentExtraction: true,
+        findMyObject: true,
+        whatsChanged: true,
+        conversationSummary: true,
+        documentExplainer: true,
       },
     });
   });
@@ -1398,6 +1561,466 @@ export function createApiApp(): express.Express {
       res.json({reply});
     } catch (err) {
       logSafeError('Assistant request failed', err);
+      sendMappedError(res, err, getAttemptedModel(err));
+    }
+  });
+
+  /* ==================== ACCESSIFY 2.0 ENDPOINTS ==================== */
+
+  app.post('/api/find-object', findObjectLimiter, async (req: Request, res: Response) => {
+    const ai = getAiClient();
+    if (!ai) {
+      res.status(503).json({
+        error:
+          'GEMINI_API_KEY is not configured on the server. Set GEMINI_API_KEY in your .env file locally or in your deployment environment variables.',
+        code: 'API_KEY_MISSING',
+      });
+      return;
+    }
+
+    const {
+      referenceImageBase64,
+      referenceMimeType,
+      sceneImageBase64,
+      sceneMimeType,
+      objectName,
+      objectDescription,
+      objectCategory,
+      language,
+    } = req.body ?? {};
+
+    if (typeof objectName !== 'string' || objectName.trim().length === 0) {
+      res.status(400).json({error: 'Please provide the saved object name to search for.'});
+      return;
+    }
+    if (typeof referenceImageBase64 !== 'string' || referenceImageBase64.trim().length === 0) {
+      res.status(400).json({error: 'Saved reference photo is missing for this object.'});
+      return;
+    }
+    if (typeof sceneImageBase64 !== 'string' || sceneImageBase64.trim().length === 0) {
+      res.status(400).json({error: 'Please provide a current camera scene image to search.'});
+      return;
+    }
+
+    const refParts = stripDataUrlPrefix(referenceImageBase64);
+    const sceneParts = stripDataUrlPrefix(sceneImageBase64);
+    const resolvedRefMime = (
+      typeof referenceMimeType === 'string' && referenceMimeType
+        ? referenceMimeType
+        : refParts.detectedMime || ''
+    ).toLowerCase();
+    const resolvedSceneMime = (
+      typeof sceneMimeType === 'string' && sceneMimeType
+        ? sceneMimeType
+        : sceneParts.detectedMime || ''
+    ).toLowerCase();
+
+    const refCheck = inspectImageBuffer(refParts.data, resolvedRefMime, MAX_LIVE_FRAME_BYTES);
+    if (!refCheck.valid) {
+      res.status(400).json({error: `Reference image error: ${refCheck.error}`});
+      return;
+    }
+    const sceneCheck = inspectImageBuffer(sceneParts.data, resolvedSceneMime, MAX_LIVE_FRAME_BYTES);
+    if (!sceneCheck.valid) {
+      res.status(400).json({error: `Camera scene image error: ${sceneCheck.error}`});
+      return;
+    }
+
+    const safeName = objectName.trim().slice(0, 80);
+    const safeDesc = typeof objectDescription === 'string' ? objectDescription.trim().slice(0, 300) : '';
+    const safeCat = typeof objectCategory === 'string' ? objectCategory.trim().slice(0, 60) : '';
+    const isHindi = language === 'hi' || language === 'hi-IN';
+
+    try {
+      const promptLines = [
+        `Target personal object name: "${safeName}"`,
+        safeCat ? `Category: ${safeCat}` : '',
+        safeDesc ? `User description: ${safeDesc}` : '',
+        'Image 1 is the SAVED REFERENCE PHOTO of the user’s personal item.',
+        'Image 2 is the CURRENT CAMERA SCENE.',
+        'Compare Image 2 against Image 1 carefully. Only set found="yes" if you can see visual features that plausibly match the saved item.',
+        'Set found="no" if not visible, and "uncertain" if obscured, blurry, or only partially similar. Never fabricate a match or claim exact distance.',
+        isHindi
+          ? 'Respond in simple, natural conversational Hindi (Devanagari script) in spokenSummary, visualEvidence, confidenceExplanation, approximatePosition, and suggestedNextAction.'
+          : 'Respond in clear, plain English suitable for immediate screen-reader or voice playback.',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const {interaction} = await withTimeout(
+        createInteractionWithFallback(
+          ai,
+          {
+            system_instruction:
+              'You are ACCESSIFY Find My Object assistant helping blind, low-vision, and deaf users locate personal belongings by comparing a saved reference photo against a live camera frame. ' +
+              VISION_SAFETY_INSTRUCTIONS,
+            input: [
+              {type: 'image', mime_type: resolvedRefMime, data: refParts.data},
+              {type: 'image', mime_type: resolvedSceneMime, data: sceneParts.data},
+              {type: 'text', text: promptLines},
+            ],
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: FIND_OBJECT_SCHEMA,
+            },
+            generation_config: {thinking_level: 'low'},
+          },
+          'Find object search',
+        ),
+      );
+
+      const rawText = interaction.output_text?.trim();
+      if (!rawText) {
+        res.status(502).json({error: 'The AI did not return an object search result. Please try again.'});
+        return;
+      }
+
+      const parsed = parseJsonResponse(rawText);
+      const foundRaw = typeof parsed.found === 'string' ? parsed.found.toLowerCase() : 'uncertain';
+      const found: 'yes' | 'no' | 'uncertain' =
+        foundRaw === 'yes' || foundRaw === 'no' ? foundRaw : 'uncertain';
+
+      res.json({
+        found,
+        matchedObjectName: String(parsed.matchedObjectName || safeName),
+        approximatePosition: String(parsed.approximatePosition || ''),
+        visualEvidence: String(parsed.visualEvidence || ''),
+        confidenceExplanation: String(parsed.confidenceExplanation || ''),
+        suggestedNextAction: String(parsed.suggestedNextAction || ''),
+        spokenSummary: String(parsed.spokenSummary || ''),
+      });
+    } catch (err) {
+      logSafeError('Find object failed', err);
+      sendMappedError(res, err, getAttemptedModel(err));
+    }
+  });
+
+  app.post('/api/compare-scenes', compareScenesLimiter, async (req: Request, res: Response) => {
+    const ai = getAiClient();
+    if (!ai) {
+      res.status(503).json({
+        error:
+          'GEMINI_API_KEY is not configured on the server. Set GEMINI_API_KEY in your .env file locally or in your deployment environment variables.',
+        code: 'API_KEY_MISSING',
+      });
+      return;
+    }
+
+    const {beforeImageBase64, beforeMimeType, afterImageBase64, afterMimeType, language} =
+      req.body ?? {};
+
+    if (typeof beforeImageBase64 !== 'string' || beforeImageBase64.trim().length === 0) {
+      res.status(400).json({error: 'Please capture or upload the first (Before) snapshot.'});
+      return;
+    }
+    if (typeof afterImageBase64 !== 'string' || afterImageBase64.trim().length === 0) {
+      res.status(400).json({error: 'Please capture or upload the second (Now) snapshot.'});
+      return;
+    }
+
+    const beforeParts = stripDataUrlPrefix(beforeImageBase64);
+    const afterParts = stripDataUrlPrefix(afterImageBase64);
+    const resolvedBeforeMime = (
+      typeof beforeMimeType === 'string' && beforeMimeType
+        ? beforeMimeType
+        : beforeParts.detectedMime || ''
+    ).toLowerCase();
+    const resolvedAfterMime = (
+      typeof afterMimeType === 'string' && afterMimeType
+        ? afterMimeType
+        : afterParts.detectedMime || ''
+    ).toLowerCase();
+
+    const beforeCheck = inspectImageBuffer(beforeParts.data, resolvedBeforeMime, MAX_LIVE_FRAME_BYTES);
+    if (!beforeCheck.valid) {
+      res.status(400).json({error: `Before snapshot error: ${beforeCheck.error}`});
+      return;
+    }
+    const afterCheck = inspectImageBuffer(afterParts.data, resolvedAfterMime, MAX_LIVE_FRAME_BYTES);
+    if (!afterCheck.valid) {
+      res.status(400).json({error: `Now snapshot error: ${afterCheck.error}`});
+      return;
+    }
+
+    const isHindi = language === 'hi' || language === 'hi-IN';
+
+    try {
+      const prompt = [
+        'Image 1 is the BEFORE snapshot. Image 2 is the NOW snapshot.',
+        'Compare both snapshots honestly and describe only visually supported differences:',
+        '- Objects that appeared or are no longer visible',
+        '- Objects that appear to have changed position',
+        '- Notable lighting changes or overall scene differences',
+        'If camera angle shifted between shots, note that in uncertainty instead of claiming exact movement without evidence.',
+        isHindi
+          ? 'Respond in simple, clear conversational Hindi (Devanagari script) for all text fields.'
+          : 'Respond in clear, plain English suitable for both visual cards and spoken playback.',
+      ].join('\n');
+
+      const {interaction} = await withTimeout(
+        createInteractionWithFallback(
+          ai,
+          {
+            system_instruction:
+              'You are ACCESSIFY What’s Changed visual comparison assistant. Never invent changes or claim exact metric distance. ' +
+              VISION_SAFETY_INSTRUCTIONS,
+            input: [
+              {type: 'image', mime_type: resolvedBeforeMime, data: beforeParts.data},
+              {type: 'image', mime_type: resolvedAfterMime, data: afterParts.data},
+              {type: 'text', text: prompt},
+            ],
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: COMPARE_SCENES_SCHEMA,
+            },
+            generation_config: {thinking_level: 'low'},
+          },
+          'Scene comparison',
+        ),
+      );
+
+      const rawText = interaction.output_text?.trim();
+      if (!rawText) {
+        res.status(502).json({error: 'The AI did not return a scene comparison. Please try again.'});
+        return;
+      }
+
+      const parsed = parseJsonResponse(rawText);
+      const levelRaw = typeof parsed.overallChangeLevel === 'string' ? parsed.overallChangeLevel : 'minor';
+      const overallChangeLevel =
+        levelRaw === 'none' || levelRaw === 'minor' || levelRaw === 'moderate' || levelRaw === 'major'
+          ? levelRaw
+          : 'minor';
+      const validKinds = new Set(['appeared', 'missing', 'moved', 'lighting', 'environment']);
+      const changes = Array.isArray(parsed.changes)
+        ? parsed.changes
+            .filter((c): c is Record<string, unknown> => typeof c === 'object' && c !== null)
+            .map((c) => ({
+              kind: validKinds.has(String(c.kind))
+                ? (String(c.kind) as 'appeared' | 'missing' | 'moved' | 'lighting' | 'environment')
+                : 'environment',
+              description: typeof c.description === 'string' ? c.description.trim().slice(0, 260) : '',
+              confidence: normalizeConfidence(c.confidence),
+            }))
+            .filter((c) => c.description.length > 0)
+            .slice(0, 10)
+        : [];
+
+      res.json({
+        summary: String(parsed.summary || ''),
+        overallChangeLevel,
+        changes,
+        lightingChange: String(parsed.lightingChange || ''),
+        uncertainty: String(parsed.uncertainty || ''),
+      });
+    } catch (err) {
+      logSafeError('Scene comparison failed', err);
+      sendMappedError(res, err, getAttemptedModel(err));
+    }
+  });
+
+  app.post('/api/summarize-conversation', assistantLimiter, async (req: Request, res: Response) => {
+    const ai = getAiClient();
+    if (!ai) {
+      res.status(503).json({
+        error:
+          'GEMINI_API_KEY is not configured on the server. Set GEMINI_API_KEY in your .env file locally or in your deployment environment variables.',
+        code: 'API_KEY_MISSING',
+      });
+      return;
+    }
+
+    const {transcript, language} = req.body ?? {};
+    if (!Array.isArray(transcript) || transcript.length === 0) {
+      res.status(400).json({error: 'Please record or enter conversation text before summarizing.'});
+      return;
+    }
+
+    const lines = transcript
+      .filter(
+        (t: unknown): t is {speaker?: string; text: string; timestamp?: string} =>
+          typeof t === 'object' &&
+          t !== null &&
+          typeof (t as {text?: unknown}).text === 'string' &&
+          (t as {text: string}).text.trim().length > 0,
+      )
+      .slice(-200)
+      .map((t) => {
+        const prefix =
+          typeof t.speaker === 'string' && t.speaker.trim() ? `${t.speaker.trim()}: ` : '';
+        return `${prefix}${t.text.trim().slice(0, 500)}`;
+      });
+
+    if (lines.length === 0) {
+      res.status(400).json({error: 'Conversation transcript is empty.'});
+      return;
+    }
+
+    const joined = lines.join('\n').slice(0, 28_000);
+    const isHindi = language === 'hi' || language === 'hi-IN';
+
+    try {
+      const {interaction} = await withTimeout(
+        createInteractionWithFallback(
+          ai,
+          {
+            system_instruction:
+              'You summarize real-time spoken transcripts cleanly for deaf, hard-of-hearing, and blind users. ' +
+              'Extract only facts actually stated in the transcript. Never invent speaker identities or action items. ' +
+              (isHindi
+                ? 'Respond in simple, clear Hindi (Devanagari script).'
+                : 'Respond in clear, plain English.'),
+            input: `Summarize this conversation transcript:\n\n${joined}`,
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: CONVERSATION_SUMMARY_SCHEMA,
+            },
+            generation_config: {thinking_level: 'low'},
+          },
+          'Conversation summary',
+        ),
+      );
+
+      const rawText = interaction.output_text?.trim();
+      if (!rawText) {
+        res.status(502).json({error: 'Could not generate conversation summary. Please try again.'});
+        return;
+      }
+
+      const parsed = parseJsonResponse(rawText);
+      const cleanList = (v: unknown) =>
+        Array.isArray(v)
+          ? v.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 10)
+          : [];
+
+      res.json({
+        summary: String(parsed.summary || ''),
+        keyPoints: cleanList(parsed.keyPoints),
+        actionItems: cleanList(parsed.actionItems),
+        topics: cleanList(parsed.topics),
+      });
+    } catch (err) {
+      logSafeError('Conversation summary failed', err);
+      sendMappedError(res, err, getAttemptedModel(err));
+    }
+  });
+
+  app.post('/api/explain-document', extractDocumentLimiter, async (req: Request, res: Response) => {
+    const ai = getAiClient();
+    if (!ai) {
+      res.status(503).json({
+        error:
+          'GEMINI_API_KEY is not configured on the server. Set GEMINI_API_KEY in your .env file locally or in your deployment environment variables.',
+        code: 'API_KEY_MISSING',
+      });
+      return;
+    }
+
+    const {fileBase64, mimeType, fileName, text, title, language} = req.body ?? {};
+    const safeName =
+      typeof fileName === 'string' && fileName.trim()
+        ? fileName.trim().slice(0, 120)
+        : typeof title === 'string' && title.trim()
+          ? title.trim().slice(0, 120)
+          : 'Document';
+    const isHindi = language === 'hi' || language === 'hi-IN';
+
+    const inputBlocks: Array<
+      | {type: 'image'; mime_type: string; data: string}
+      | {type: 'document'; mime_type: string; data: string}
+      | {type: 'text'; text: string}
+    > = [];
+
+    if (typeof fileBase64 === 'string' && fileBase64.trim().length > 0) {
+      const {data, detectedMime} = stripDataUrlPrefix(fileBase64);
+      const resolvedMime = (
+        typeof mimeType === 'string' && mimeType ? mimeType : detectedMime || ''
+      ).toLowerCase();
+
+      if (resolvedMime === 'application/pdf') {
+        const byteSize = estimateBase64Bytes(data);
+        if (byteSize === 0 || byteSize > MAX_PDF_BYTES) {
+          res.status(400).json({
+            error: 'PDF exceeds the 3 MB serverless upload limit or is empty. Please choose a smaller PDF.',
+          });
+          return;
+        }
+        inputBlocks.push({type: 'document', mime_type: 'application/pdf', data});
+      } else if (ALLOWED_IMAGE_MIMES.has(resolvedMime)) {
+        const check = inspectImageBuffer(data, resolvedMime, MAX_IMAGE_BYTES);
+        if (!check.valid) {
+          res.status(400).json({error: check.error});
+          return;
+        }
+        inputBlocks.push({type: 'image', mime_type: resolvedMime, data});
+      } else {
+        res.status(400).json({
+          error: 'Unsupported document format. Upload PNG, JPEG, WebP, PDF (<= 3 MB), TXT, or MD.',
+        });
+        return;
+      }
+    } else if (typeof text === 'string' && text.trim().length > 0) {
+      inputBlocks.push({type: 'text', text: `Document text ("${safeName}"):\n${text.trim().slice(0, 24_000)}`});
+    } else {
+      res.status(400).json({error: 'Please capture, upload, or paste document content to explain.'});
+      return;
+    }
+
+    inputBlocks.push({
+      type: 'text',
+      text: [
+        `Analyze "${safeName}".`,
+        '1. Extract all readable text accurately in natural reading order.',
+        '2. Provide a concise summary (' + (isHindi ? 'Hindi' : 'English') + ').',
+        '3. Provide BOTH a simple everyday English explanation AND a simple conversational Hindi (Devanagari) explanation.',
+        '4. Extract key information (amounts, dates, names, steps) and any deadlines/warnings.',
+      ].join('\n'),
+    });
+
+    try {
+      const {interaction} = await withTimeout(
+        createInteractionWithFallback(
+          ai,
+          {
+            system_instruction:
+              'You are ACCESSIFY Smart Document Explainer helping blind, low-vision, deaf, and cognitive accessibility users understand forms, bills, notices, prescriptions, and study sheets accurately. Never invent facts not in the document.',
+            input: inputBlocks,
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: EXPLAIN_DOCUMENT_SCHEMA,
+            },
+            generation_config: {thinking_level: 'low'},
+          },
+          'Document explainer',
+        ),
+      );
+
+      const rawText = interaction.output_text?.trim();
+      if (!rawText) {
+        res.status(502).json({error: 'Could not extract or explain this document. Please try again.'});
+        return;
+      }
+
+      const parsed = parseJsonResponse(rawText);
+      const cleanArr = (v: unknown) =>
+        Array.isArray(v)
+          ? v.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 10)
+          : [];
+
+      res.json({
+        extractedText: String(parsed.extractedText || (typeof text === 'string' ? text.trim() : '')),
+        summary: String(parsed.summary || ''),
+        simpleEnglishExplanation: String(parsed.simpleEnglishExplanation || ''),
+        simpleHindiExplanation: String(parsed.simpleHindiExplanation || ''),
+        keyInformation: cleanArr(parsed.keyInformation),
+        warningsOrDeadlines: cleanArr(parsed.warningsOrDeadlines),
+      });
+    } catch (err) {
+      logSafeError('Document explainer failed', err);
       sendMappedError(res, err, getAttemptedModel(err));
     }
   });

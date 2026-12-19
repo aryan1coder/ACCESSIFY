@@ -1,4 +1,5 @@
 import {
+  Bell,
   Contrast,
   EarOff,
   EyeOff,
@@ -10,14 +11,18 @@ import {
   Trash2,
   Users,
   Vibrate,
+  Volume2,
 } from 'lucide-react';
 import {ToggleSwitch} from '../components/GlassUI';
+import {PWAInstallButton} from '../components/PWAInstallPrompt';
 import {WorkspaceLayout} from '../components/WorkspaceLayout';
 import {KEYBOARD_SHORTCUTS} from '../constants';
 import {useAccessibility} from '../context/AccessibilityContext';
 import {useHapticFeedback} from '../hooks/useHapticFeedback';
 import type {
   AccessibilityProfile,
+  AlertPreferences,
+  AlertSensitivity,
   AppLanguage,
   FontScale,
   HapticIntensity,
@@ -44,6 +49,24 @@ export function SettingsPage({onNavigate}: SettingsPageProps) {
   const hapticEnabled = preferences.hapticEnabled ?? true;
   const hapticIntensity = preferences.hapticIntensity ?? 'medium';
   const hapticAudioFallback = preferences.hapticAudioFallback ?? false;
+  const voiceFeedbackEnabled = preferences.voiceFeedbackEnabled ?? true;
+  const alertPreferences: AlertPreferences = preferences.alertPreferences ?? {
+    loudSound: true,
+    suddenImpulse: true,
+    screenFlash: true,
+    hapticAlert: true,
+    spokenAlert: true,
+    sensitivity: 'medium',
+  };
+
+  const updateAlertPreferences = (patch: Partial<AlertPreferences>) => {
+    updatePreferences({
+      alertPreferences: {
+        ...alertPreferences,
+        ...patch,
+      },
+    });
+  };
 
   const haptic = useHapticFeedback({
     enabled: hapticEnabled,
@@ -213,7 +236,7 @@ export function SettingsPage({onNavigate}: SettingsPageProps) {
                 return (
                   <div
                     key={opt.value}
-                    className={`flex h-full flex-col justify-between rounded-[16px] border p-4 transition-colors ${
+                    className={`flex h-full min-w-0 flex-col justify-between rounded-[16px] border p-4 transition-colors ${
                       active
                         ? 'hc-primary border-[var(--accent)] bg-[var(--accent-soft)]'
                         : 'border-[var(--border)] bg-[var(--surface-subtle)]/40 dark:bg-white/[0.03]'
@@ -223,7 +246,7 @@ export function SettingsPage({onNavigate}: SettingsPageProps) {
                       type="button"
                       onClick={() => handleSelectProfile(opt.value)}
                       aria-pressed={active}
-                      className="flex flex-col items-start text-left"
+                      className="flex w-full min-w-0 flex-col items-start text-left"
                     >
                       <Icon
                         className={`h-5 w-5 shrink-0 ${active ? 'text-[var(--accent)]' : 'text-[var(--ink-subtle)]'}`}
@@ -403,35 +426,127 @@ export function SettingsPage({onNavigate}: SettingsPageProps) {
             </div>
           </section>
 
-          {/* Default Speech Speed */}
-          <section className="glass-panel rounded-[24px] p-6">
-            <div className="flex items-center justify-between gap-3">
+          {/* Default Speech Speed & Voice Feedback */}
+          <section className="glass-panel rounded-[24px] p-6 space-y-5">
+            <div>
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-start gap-3">
+                  <Volume2 className="mt-0.5 h-5 w-5 shrink-0 text-[var(--accent)]" aria-hidden="true" />
+                  <div>
+                    <h2 className="font-display text-lg font-bold text-[var(--ink)]">
+                      Speech &amp; Voice Feedback
+                    </h2>
+                    <p className="mt-1 text-sm text-[var(--ink-muted)]">
+                      Applied across Find My Object, What&apos;s Changed, Document Explainer, and Image Studio.
+                    </p>
+                  </div>
+                </div>
+                <span className="font-mono-num text-xl font-bold text-[var(--accent)] shrink-0">
+                  {preferences.defaultSpeechRate.toFixed(1)}×
+                </span>
+              </div>
+              <input
+                type="range"
+                aria-label="Default speech speed"
+                min={0.5}
+                max={2}
+                step={0.1}
+                value={preferences.defaultSpeechRate}
+                onChange={(e) => updatePreferences({defaultSpeechRate: Number(e.target.value)})}
+                className="mt-4 w-full min-h-[44px] cursor-pointer accent-[var(--accent)]"
+              />
+              <div className="flex justify-between text-[11px] font-mono-num text-[var(--ink-subtle)]">
+                <span>0.5× Slower</span>
+                <span>1.0×</span>
+                <span>2.0× Faster</span>
+              </div>
+            </div>
+
+            <div className="border-t border-[var(--border)]/80 pt-4">
+              <ToggleSwitch
+                checked={voiceFeedbackEnabled}
+                onChange={(checked) => updatePreferences({voiceFeedbackEnabled: checked})}
+                label="Automatic voice feedback"
+                description="Automatically speak guidance, summaries, and results in Blind Mode and Smart Tools."
+              />
+            </div>
+          </section>
+
+          {/* Personal Sound Alert Preferences */}
+          <section className="glass-panel rounded-[24px] p-6 space-y-5">
+            <div className="flex items-start gap-3">
+              <Bell className="mt-0.5 h-5 w-5 shrink-0 text-[var(--accent)]" aria-hidden="true" />
               <div>
                 <h2 className="font-display text-lg font-bold text-[var(--ink)]">
-                  Default Speech Speed
+                  Personal Alert Preferences
                 </h2>
                 <p className="mt-1 text-sm text-[var(--ink-muted)]">
-                  Applied when listening in Image Studio, Smart Text Reader, and AI Assistant.
+                  Shared across Blind Mode, Deaf Mode, and Personal Alert Intelligence (uses honest energy/impulse detection).
                 </p>
               </div>
-              <span className="font-mono-num text-xl font-bold text-[var(--accent)] shrink-0">
-                {preferences.defaultSpeechRate.toFixed(1)}×
-              </span>
             </div>
-            <input
-              type="range"
-              aria-label="Default speech speed"
-              min={0.5}
-              max={2}
-              step={0.1}
-              value={preferences.defaultSpeechRate}
-              onChange={(e) => updatePreferences({defaultSpeechRate: Number(e.target.value)})}
-              className="mt-4 w-full min-h-[44px] cursor-pointer accent-[var(--accent)]"
-            />
-            <div className="flex justify-between text-[11px] font-mono-num text-[var(--ink-subtle)]">
-              <span>0.5× Slower</span>
-              <span>1.0×</span>
-              <span>2.0× Faster</span>
+
+            <div className="space-y-4">
+              <ToggleSwitch
+                checked={alertPreferences.loudSound}
+                onChange={(checked) => updateAlertPreferences({loudSound: checked})}
+                label="Loud sustained sound alerts"
+                description="Notify when ambient microphone sound stays above threshold."
+              />
+              <ToggleSwitch
+                checked={alertPreferences.suddenImpulse}
+                onChange={(checked) => updateAlertPreferences({suddenImpulse: checked})}
+                label="Sudden impulse sound alerts"
+                description="Notify on sharp unexpected spikes (knocks, drops, nearby sounds)."
+              />
+              <ToggleSwitch
+                checked={alertPreferences.screenFlash}
+                onChange={(checked) => updateAlertPreferences({screenFlash: checked})}
+                label="Visual screen flash alert"
+                description="Flash a calm visual border pulse unless Reduced Motion is enabled."
+              />
+              <ToggleSwitch
+                checked={alertPreferences.hapticAlert}
+                onChange={(checked) => updateAlertPreferences({hapticAlert: checked})}
+                label="Vibration alert pulse"
+                description="Trigger tactile vibration on supported mobile devices."
+              />
+              <ToggleSwitch
+                checked={alertPreferences.spokenAlert}
+                onChange={(checked) => updateAlertPreferences({spokenAlert: checked})}
+                label="Spoken alert announcement"
+                description="Speak brief alerts aloud when voice feedback is enabled."
+              />
+
+              <div>
+                <p className="text-xs font-semibold text-[var(--ink-muted)] mb-2">
+                  Microphone Sensitivity
+                </p>
+                <div
+                  role="group"
+                  aria-label="Alert sensitivity"
+                  className="surface-inset grid grid-cols-3 gap-1 rounded-[14px] bg-[var(--surface-subtle)]/55 dark:bg-white/[0.04] p-1"
+                >
+                  {(['low', 'medium', 'high'] as AlertSensitivity[]).map((lvl) => {
+                    const active = alertPreferences.sensitivity === lvl;
+                    return (
+                      <button
+                        key={lvl}
+                        type="button"
+                        onClick={() => updateAlertPreferences({sensitivity: lvl})}
+                        aria-pressed={active}
+                        className={`min-h-[44px] rounded-[10px] px-3 py-2 text-sm font-bold capitalize transition-colors ${
+                          active
+                            ? 'hc-primary bg-[var(--surface)] text-[var(--ink)] shadow-sm'
+                            : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
+                        }`}
+                      >
+                        {lvl}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
           </section>
           {/* Haptic Feedback (Tactile) */}
@@ -548,6 +663,17 @@ export function SettingsPage({onNavigate}: SettingsPageProps) {
             </ul>
           </section>
 
+          <section className="glass-panel rounded-[24px] p-6 space-y-3">
+            <h2 className="font-display text-lg font-bold text-[var(--ink)]">
+              App Installation (PWA)
+            </h2>
+            <p className="text-sm text-[var(--ink-muted)] leading-relaxed">
+              Install ACCESSIFY to your device home screen or desktop for faster launch in a
+              standalone app window.
+            </p>
+            <PWAInstallButton variant="card" />
+          </section>
+
           <section className="glass-panel rounded-[24px] p-6">
             <div className="flex items-start gap-3">
               <span className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[12px] bg-[var(--surface-subtle)] border border-[var(--border)] text-[var(--accent)] hc-icon-tile">
@@ -558,11 +684,12 @@ export function SettingsPage({onNavigate}: SettingsPageProps) {
                   Privacy &amp; Local Data
                 </h2>
                 <p className="mt-1.5 text-sm text-[var(--ink-muted)] leading-relaxed">
-                  ACCESSIFY is memory-only for your content. Uploaded images, live camera frames,
-                  PDF documents, and voice transcripts are never saved to{' '}
-                  <code className="font-mono-num text-xs">localStorage</code>, activity history, or
-                  our server. Only your display preferences and brief activity titles/counts stay
-                  locally on this device.
+                  Temporary camera scenes, What&apos;s Changed snapshots, document scans, and live
+                  captions stay in memory and are cleared automatically. Only items you explicitly
+                  add to My Saved Objects (metadata in{' '}
+                  <code className="font-mono-num text-xs">localStorage</code>, optimized photos in
+                  IndexedDB), saved conversations, and your accessibility preferences remain locally
+                  on this device.
                 </p>
               </div>
             </div>

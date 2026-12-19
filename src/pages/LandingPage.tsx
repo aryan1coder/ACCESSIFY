@@ -15,6 +15,7 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
+import {PWAInstallButton} from '../components/PWAInstallPrompt';
 import {HERO_IMAGE, SAMPLE_IMAGES, TOOL_META} from '../constants';
 import {useAccessibility} from '../context/AccessibilityContext';
 import type {AccessibilityProfile, PageId, ToolKey} from '../types';
@@ -174,6 +175,8 @@ export function LandingPage({onNavigate}: LandingPageProps) {
               )}
             </button>
 
+            <PWAInstallButton variant="header" />
+
             <button
               type="button"
               onClick={() => onNavigate('dashboard')}
@@ -318,7 +321,7 @@ export function LandingPage({onNavigate}: LandingPageProps) {
                 <div
                   role="group"
                   aria-labelledby="landing-profile-label"
-                  className="hc-border grid grid-cols-1 sm:grid-cols-3 gap-1.5 rounded-[16px] border border-[var(--border)] bg-[var(--surface-subtle)] p-1.5"
+                  className="hc-border flex flex-col sm:flex-row sm:flex-wrap gap-1.5 rounded-[16px] border border-[var(--border)] bg-[var(--surface-subtle)] p-1.5"
                 >
                   {LANDING_PROFILES.map((profileOption) => {
                     const Icon = profileOption.icon;
@@ -331,7 +334,7 @@ export function LandingPage({onNavigate}: LandingPageProps) {
                         onClick={() =>
                           handleProfileSelect(profileOption.id, profileOption.announcement)
                         }
-                        className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-[12px] px-3 py-2 text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap ${
+                        className={`inline-flex min-h-[44px] min-w-0 sm:flex-1 items-center justify-center gap-2 rounded-[12px] px-3 py-2 text-xs sm:text-sm font-semibold leading-snug text-center transition-colors ${
                           selected
                             ? 'glass-btn-primary hc-primary shadow-sm'
                             : 'text-[var(--ink-muted)] hover:bg-[var(--surface)]/80 hover:text-[var(--ink)]'

@@ -1,20 +1,27 @@
 import React, {useEffect, useRef, useState} from 'react';
 import {
   Accessibility,
+  Bell,
   BookOpen,
   Captions,
   Contrast,
+  FileText,
+  GitCompare,
   Home,
   Image as ImageIcon,
   LayoutDashboard,
   Menu,
+  MessageSquare,
   MessageSquareText,
   Moon,
+  Package,
+  Search,
   Settings,
   Sun,
   Users,
   X,
 } from 'lucide-react';
+import {PWAInstallButton} from './PWAInstallPrompt';
 import {useAccessibility} from '../context/AccessibilityContext';
 import type {PageId} from '../types';
 
@@ -34,6 +41,15 @@ const NAV_ITEMS: NavItem[] = [
   {id: 'assistant', label: 'AI Assistant', shortLabel: 'AI', shortcut: 'Alt+5', icon: MessageSquareText},
   {id: 'settings', label: 'Settings', shortcut: 'Alt+6', icon: Settings},
   {id: 'profiles', label: 'Profiles', icon: Users},
+];
+
+const TOOL_NAV_ITEMS: NavItem[] = [
+  {id: 'find-object', label: 'Find My Object', shortLabel: 'Find', icon: Search},
+  {id: 'saved-objects', label: 'My Saved Objects', shortLabel: 'Saved', icon: Package},
+  {id: 'whats-changed', label: "What's Changed?", shortLabel: 'Changes', icon: GitCompare},
+  {id: 'conversation-memory', label: 'Conversation Memory', shortLabel: 'Memory', icon: MessageSquare},
+  {id: 'document-explainer', label: 'Document Explainer', shortLabel: 'Docs', icon: FileText},
+  {id: 'alerts', label: 'Personal Alerts', shortLabel: 'Alerts', icon: Bell},
 ];
 
 const MOBILE_BOTTOM_ITEMS: NavItem[] = NAV_ITEMS.slice(0, 5);
@@ -198,10 +214,40 @@ export function WorkspaceLayout({
               );
             })}
           </ul>
+
+          <div className="mt-5 pt-4 border-t border-[var(--border)]/70">
+            <p className="px-3 mb-2 text-[11px] font-bold uppercase tracking-wider text-[var(--ink-subtle)]">
+              Smart Tools
+            </p>
+            <ul className="space-y-1">
+              {TOOL_NAV_ITEMS.map((item) => {
+                const Icon = item.icon;
+                const active = currentPage === item.id;
+                return (
+                  <li key={item.id}>
+                    <button
+                      type="button"
+                      onClick={() => handleSelectPage(item.id)}
+                      aria-current={active ? 'page' : undefined}
+                      className={`group/item flex w-full min-h-[44px] items-center gap-3 rounded-[12px] px-3 py-2 text-left text-sm font-medium transition-colors duration-state-change ease-state-change whitespace-nowrap border ${
+                        active
+                          ? 'bg-[var(--accent-soft)] text-[var(--accent)] border-[var(--accent)]/20'
+                          : 'border-transparent text-[var(--ink-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)]'
+                      }`}
+                    >
+                      <Icon className="h-4.5 w-4.5 shrink-0" aria-hidden={true} />
+                      <span className="truncate">{item.label}</span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
         </nav>
       </div>
 
       <div className="border-t border-[var(--border)] pt-3 space-y-2">
+        <PWAInstallButton variant="sidebar" />
         <button
           type="button"
           onClick={() => handleSelectPage('landing')}
@@ -211,7 +257,7 @@ export function WorkspaceLayout({
           <span>Back to Home</span>
         </button>
         <p className="px-3 text-xs leading-relaxed text-[var(--ink-subtle)]">
-          Uploads stay in memory and are never saved to browser storage.
+          Scene frames stay in memory; saved objects stay locally in your browser.
         </p>
       </div>
     </>

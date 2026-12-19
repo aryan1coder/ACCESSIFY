@@ -2,22 +2,35 @@ import {useCallback, useEffect, useRef, useState} from 'react';
 import {
   AlertCircle,
   ArrowLeft,
+  Bell,
   Camera,
   CameraOff,
+  FileText,
+  GitCompare,
   Globe,
+  LayoutGrid,
   Loader2,
+  MessageSquare,
   Mic,
   MicOff,
+  Package,
   Pause,
   Play,
   RefreshCw,
   Repeat,
+  Search,
   Send,
   Settings,
   SwitchCamera,
   VolumeX,
 } from 'lucide-react';
 import {StatusBanner, VisionSafetyNotice} from '../components/GlassUI';
+import {ConversationMemoryPanel} from '../components/features/ConversationMemoryPanel';
+import {DocumentExplainerPanel} from '../components/features/DocumentExplainerPanel';
+import {FindObjectPanel} from '../components/features/FindObjectPanel';
+import {PersonalAlertsPanel} from '../components/features/PersonalAlertsPanel';
+import {SavedObjectsPanel} from '../components/features/SavedObjectsPanel';
+import {WhatsChangedPanel} from '../components/features/WhatsChangedPanel';
 import {useAccessibility} from '../context/AccessibilityContext';
 import {useHapticFeedback} from '../hooks/useHapticFeedback';
 import {useSpeechRecognition} from '../hooks/useSpeechRecognition';
@@ -53,6 +66,15 @@ interface BlindModePageProps {
   onNavigate: (page: PageId) => void;
 }
 
+type BlindTab =
+  | 'live'
+  | 'find-object'
+  | 'saved-objects'
+  | 'whats-changed'
+  | 'document-explainer'
+  | 'conversation-memory'
+  | 'alerts';
+
 interface ConversationTurn {
   id: string;
   speaker: 'user' | 'assistant' | 'scene';
@@ -83,6 +105,10 @@ export function BlindModePage({onNavigate}: BlindModePageProps) {
 
   const tts = useSpeechSynthesis(preferences.defaultSpeechRate);
   const stt = useSpeechRecognition();
+
+  // Blind Mode section switcher
+  const [blindTab, setBlindTab] = useState<BlindTab>('live');
+  const [searchObjectId, setSearchObjectId] = useState<string | null>(null);
 
   // Camera state
   const [isActive, setIsActive] = useState(false);
@@ -341,7 +367,7 @@ export function BlindModePage({onNavigate}: BlindModePageProps) {
 
   // Gentle one-time welcome announcement (gracefully handles browser autoplay block)
   useEffect(() => {
-    if (greetedRef.current) return;
+    if (greetedRef.current || preferences.voiceFeedbackEnabled === false) return;
     greetedRef.current = true;
     const greeting = isHindi
       ? 'ACCESSIFY ब्लाइंड मोड में आपका स्वागत है। लाइव कैमरा और वॉइस सहायता शुरू करने के लिए स्क्रीन पर टैप करें।'
@@ -1409,49 +1435,121 @@ export function BlindModePage({onNavigate}: BlindModePageProps) {
           </header>
 
           {/* Launch Screen Main Content */}
-          <main id="main-content" tabIndex={-1} className="mx-auto flex w-full max-w-4xl flex-1 flex-col gap-4 px-4 py-5 sm:px-6 focus:outline-none">
-            <VisionSafetyNotice compact />
-
-            {speechBlocked && (
-              <StatusBanner tone="info" role="status">
-                {isHindi
-                  ? 'ब्राउज़र ने ऑटो-ऑडियो रोका है। नीचे स्टार्ट बटन पर टैप करते ही आवाज़ और कैमरा दोनों शुरू हो जाएंगे।'
-                  : 'Browser autoplay paused spoken greeting. Tap Start below to enable voice playback and live camera.'}
-              </StatusBanner>
-            )}
-
-            {!stt.isSupported && (
-              <StatusBanner tone="warning" role="status">
-                {isHindi
-                  ? 'इस ब्राउज़र में "Hello" वॉइस पहचान उपलब्ध नहीं है। आप कैमरा शुरू करके लिखकर प्रश्न पूछ सकते हैं।'
-                  : 'Built-in browser speech recognition is unavailable here. You can still use the full-screen camera and type questions.'}
-              </StatusBanner>
-            )}
-
-            <button
-              type="button"
-              onClick={() => void startCamera(facingMode)}
-              className="glass-btn-primary hc-primary flex min-h-[54vh] w-full flex-1 flex-col items-center justify-center gap-5 rounded-[28px] p-8 text-center shadow-xl"
+          <main id="main-content" tabIndex={-1} className="mx-auto flex w-full max-w-5xl flex-1 flex-col gap-4 px-4 py-5 sm:px-6 focus:outline-none">
+            {/* 7-Section Accessible Blind Mode Switcher */}
+            <nav
+              aria-label={isHindi ? 'ब्लाइंड मोड उपकरण' : 'Blind Mode sections'}
+              className="flex flex-wrap gap-2 rounded-[18px] border border-[var(--border)] bg-[var(--surface-subtle)] p-1.5"
             >
-              <Camera className="h-16 w-16" aria-hidden={true} />
-              <span className="font-display text-2xl sm:text-3xl font-bold text-balance">
-                {isHindi
-                  ? 'फुल-स्क्रीन कैमरा और वॉइस शुरू करें'
-                  : 'Tap Anywhere to Start Camera & Voice'}
-              </span>
-              <span className="max-w-md text-base sm:text-lg opacity-95 leading-relaxed">
-                {isHindi
-                  ? 'शुरू होते ही लाइव कैमरा दिखेगा और "Hello" या "Hey ACCESSIFY" बोलकर आप अपने सामने के दृश्य के बारे में पूछ सकेंगे।'
-                  : 'Opens full-screen live camera and listens for "Hello" or "Hey ACCESSIFY" so you can talk naturally about what is ahead.'}
-              </span>
-              {permissionState === 'denied' && (
-                <span className="mt-2 rounded-[12px] bg-black/25 px-4 py-2 text-sm font-medium">
-                  {isHindi
-                    ? 'कैमरा अनुमति ब्लॉक है — ब्राउज़र सेटिंग्स में Allow करें।'
-                    : 'Camera permission is currently blocked — allow access in browser settings.'}
-                </span>
-              )}
-            </button>
+              {(
+                [
+                  {id: 'live' as const, label: isHindi ? 'लाइव सहायता' : 'Live Assistance', icon: Camera},
+                  {id: 'find-object' as const, label: isHindi ? 'मेरी वस्तु खोजें' : 'Find My Object', icon: Search},
+                  {id: 'saved-objects' as const, label: isHindi ? 'मेरी सहेजी गई वस्तुएँ' : 'My Saved Objects', icon: Package},
+                  {id: 'whats-changed' as const, label: isHindi ? 'क्या बदला है?' : "What's Changed?", icon: GitCompare},
+                  {id: 'document-explainer' as const, label: isHindi ? 'दस्तावेज़ व्याख्या' : 'Document Explainer', icon: FileText},
+                  {id: 'conversation-memory' as const, label: isHindi ? 'संवाद स्मृति' : 'Conversation Memory', icon: MessageSquare},
+                  {id: 'alerts' as const, label: isHindi ? 'व्यक्तिगत अलर्ट' : 'Personal Alerts', icon: Bell},
+                ]
+              ).map((tab) => {
+                const Icon = tab.icon;
+                const selected = blindTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    aria-current={selected ? 'page' : undefined}
+                    onClick={() => {
+                      if (isActiveRef.current) stopEverything();
+                      haptic.trigger('confirm');
+                      setBlindTab(tab.id);
+                      announce(tab.label);
+                    }}
+                    className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-[12px] px-3.5 text-xs sm:text-sm font-bold transition-colors whitespace-nowrap ${
+                      selected
+                        ? 'hc-primary bg-[var(--accent)] text-[var(--accent-ink)]'
+                        : 'text-[var(--ink-muted)] hover:bg-[var(--surface)] hover:text-[var(--ink)]'
+                    }`}
+                  >
+                    <Icon className="h-4 w-4 shrink-0" aria-hidden={true} />
+                    <span>{tab.label}</span>
+                  </button>
+                );
+              })}
+            </nav>
+
+            {blindTab === 'live' && (
+              <>
+                <VisionSafetyNotice compact />
+
+                {speechBlocked && (
+                  <StatusBanner tone="info" role="status">
+                    {isHindi
+                      ? 'ब्राउज़र ने ऑटो-ऑडियो रोका है। नीचे स्टार्ट बटन पर टैप करते ही आवाज़ और कैमरा दोनों शुरू हो जाएंगे।'
+                      : 'Browser autoplay paused spoken greeting. Tap Start below to enable voice playback and live camera.'}
+                  </StatusBanner>
+                )}
+
+                {!stt.isSupported && (
+                  <StatusBanner tone="warning" role="status">
+                    {isHindi
+                      ? 'इस ब्राउज़र में "Hello" वॉइस पहचान उपलब्ध नहीं है। आप कैमरा शुरू करके लिखकर प्रश्न पूछ सकते हैं।'
+                      : 'Built-in browser speech recognition is unavailable here. You can still use the full-screen camera and type questions.'}
+                  </StatusBanner>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => void startCamera(facingMode)}
+                  className="glass-btn-primary hc-primary flex min-h-[50vh] w-full flex-1 flex-col items-center justify-center gap-5 rounded-[28px] p-8 text-center shadow-xl"
+                >
+                  <Camera className="h-16 w-16" aria-hidden={true} />
+                  <span className="font-display text-2xl sm:text-3xl font-bold text-balance">
+                    {isHindi
+                      ? 'फुल-स्क्रीन कैमरा और वॉइस शुरू करें'
+                      : 'Tap Anywhere to Start Camera & Voice'}
+                  </span>
+                  <span className="max-w-md text-base sm:text-lg opacity-95 leading-relaxed">
+                    {isHindi
+                      ? 'शुरू होते ही लाइव कैमरा दिखेगा और "Hello" या "Hey ACCESSIFY" बोलकर आप अपने सामने के दृश्य के बारे में पूछ सकेंगे।'
+                      : 'Opens full-screen live camera and listens for "Hello" or "Hey ACCESSIFY" so you can talk naturally about what is ahead.'}
+                  </span>
+                  {permissionState === 'denied' && (
+                    <span className="mt-2 rounded-[12px] bg-black/25 px-4 py-2 text-sm font-medium">
+                      {isHindi
+                        ? 'कैमरा अनुमति ब्लॉक है — ब्राउज़र सेटिंग्स में Allow करें।'
+                        : 'Camera permission is currently blocked — allow access in browser settings.'}
+                    </span>
+                  )}
+                </button>
+              </>
+            )}
+
+            {blindTab === 'find-object' && (
+              <FindObjectPanel
+                mode="blind"
+                initialObjectId={searchObjectId}
+                onOpenSavedObjects={() => setBlindTab('saved-objects')}
+              />
+            )}
+
+            {blindTab === 'saved-objects' && (
+              <SavedObjectsPanel
+                mode="blind"
+                onSearchObject={(id) => {
+                  setSearchObjectId(id);
+                  setBlindTab('find-object');
+                }}
+              />
+            )}
+
+            {blindTab === 'whats-changed' && <WhatsChangedPanel mode="blind" />}
+
+            {blindTab === 'document-explainer' && <DocumentExplainerPanel mode="blind" />}
+
+            {blindTab === 'conversation-memory' && <ConversationMemoryPanel mode="blind" />}
+
+            {blindTab === 'alerts' && <PersonalAlertsPanel mode="blind" />}
           </main>
         </>
       ) : (
@@ -1509,6 +1607,19 @@ export function BlindModePage({onNavigate}: BlindModePageProps) {
                     </span>
                   </button>
                 )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    stopEverything();
+                    setBlindTab('find-object');
+                  }}
+                  aria-label={isHindi ? 'वस्तु खोजें और अन्य उपकरण खोलें' : 'Open Blind Mode tools'}
+                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-[12px] border border-white/20 bg-black/55 px-3 text-xs sm:text-sm font-semibold text-white backdrop-blur-md hover:bg-black/75 whitespace-nowrap"
+                >
+                  <LayoutGrid className="h-4 w-4" aria-hidden={true} />
+                  <span className="hidden sm:inline">{isHindi ? 'उपकरण' : 'Tools'}</span>
+                </button>
 
                 <button
                   type="button"

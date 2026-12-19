@@ -8,13 +8,29 @@ export type PageId =
   | 'reader'
   | 'captions'
   | 'assistant'
-  | 'settings';
+  | 'settings'
+  | 'find-object'
+  | 'saved-objects'
+  | 'whats-changed'
+  | 'conversation-memory'
+  | 'document-explainer'
+  | 'alerts';
 
 export type ThemeMode = 'light' | 'dark' | 'high-contrast';
 export type FontScale = 'normal' | 'large' | 'xl';
 export type AccessibilityProfile = 'general' | 'blind' | 'deaf';
 export type AppLanguage = 'en' | 'hi';
 export type HapticIntensity = 'light' | 'medium' | 'strong';
+export type AlertSensitivity = 'low' | 'medium' | 'high';
+
+export interface AlertPreferences {
+  loudSound: boolean;
+  suddenImpulse: boolean;
+  screenFlash: boolean;
+  hapticAlert: boolean;
+  spokenAlert: boolean;
+  sensitivity: AlertSensitivity;
+}
 
 export interface AccessibilityPreferences {
   theme: ThemeMode;
@@ -28,6 +44,8 @@ export interface AccessibilityPreferences {
   hapticEnabled?: boolean;
   hapticIntensity?: HapticIntensity;
   hapticAudioFallback?: boolean;
+  voiceFeedbackEnabled?: boolean;
+  alertPreferences?: AlertPreferences;
 }
 
 export type ToolKey = 'image' | 'reader' | 'captions' | 'assistant';
@@ -114,4 +132,95 @@ export interface ToastNotice {
   id: string;
   message: string;
   tone: 'info' | 'success' | 'error';
+}
+
+/* ==================== ACCESSIFY 2.0 DOMAIN TYPES ==================== */
+
+export type SavedObjectCategory =
+  | 'Personal Belongings'
+  | 'Bags & Carry'
+  | 'Keys & Wallet'
+  | 'Eyewear & Medical'
+  | 'Electronics'
+  | 'Study & Office'
+  | 'Custom';
+
+export interface SavedObjectMetadata {
+  id: string;
+  name: string;
+  aliases: string[];
+  category: SavedObjectCategory;
+  description: string;
+  imageId: string;
+  imageMimeType: string;
+  imageWidth: number;
+  imageHeight: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StoredObjectImageRecord {
+  imageId: string;
+  blob?: Blob;
+  dataUrl?: string;
+  mimeType: string;
+  width: number;
+  height: number;
+  byteSize: number;
+  updatedAt: string;
+}
+
+export interface FindObjectResult {
+  found: 'yes' | 'no' | 'uncertain';
+  matchedObjectName: string;
+  approximatePosition: string;
+  visualEvidence: string;
+  confidenceExplanation: string;
+  suggestedNextAction: string;
+  spokenSummary: string;
+}
+
+export interface SceneChangeItem {
+  kind: 'appeared' | 'missing' | 'moved' | 'lighting' | 'environment';
+  description: string;
+  confidence: 'high' | 'medium' | 'low';
+}
+
+export interface SceneComparisonResult {
+  summary: string;
+  overallChangeLevel: 'none' | 'minor' | 'moderate' | 'major';
+  changes: SceneChangeItem[];
+  lightingChange: string;
+  uncertainty: string;
+}
+
+export interface ConversationTranscriptTurn {
+  id: string;
+  speaker?: string;
+  text: string;
+  timestamp: string;
+}
+
+export interface ConversationSummaryResult {
+  summary: string;
+  keyPoints: string[];
+  actionItems: string[];
+  topics: string[];
+}
+
+export interface ConversationSessionRecord {
+  id: string;
+  title: string;
+  createdAt: string;
+  turns: ConversationTranscriptTurn[];
+  summary: ConversationSummaryResult | null;
+}
+
+export interface DocumentExplanationResult {
+  extractedText: string;
+  summary: string;
+  simpleEnglishExplanation: string;
+  simpleHindiExplanation: string;
+  keyInformation: string[];
+  warningsOrDeadlines: string[];
 }

@@ -5,6 +5,8 @@ import type {
   ActiveDocumentContext,
   ActiveImageContext,
   ActivityEntry,
+  AlertPreferences,
+  AlertSensitivity,
   AppLanguage,
   FontScale,
   HapticIntensity,
@@ -25,6 +27,17 @@ const VALID_LANGUAGES: readonly AppLanguage[] = ['en', 'hi'];
 const VALID_HAPTIC_INTENSITIES: readonly HapticIntensity[] = ['light', 'medium', 'strong'];
 const VALID_TOOLS: readonly ToolKey[] = ['image', 'reader', 'captions', 'assistant'];
 
+const VALID_ALERT_SENSITIVITIES: readonly AlertSensitivity[] = ['low', 'medium', 'high'];
+
+const DEFAULT_ALERT_PREFERENCES: AlertPreferences = {
+  loudSound: true,
+  suddenImpulse: true,
+  screenFlash: true,
+  hapticAlert: true,
+  spokenAlert: true,
+  sensitivity: 'medium',
+};
+
 const DEFAULT_PREFERENCES: AccessibilityPreferences = {
   theme: 'light',
   fontScale: 'normal',
@@ -37,6 +50,8 @@ const DEFAULT_PREFERENCES: AccessibilityPreferences = {
   hapticEnabled: true,
   hapticIntensity: 'medium',
   hapticAudioFallback: false,
+  voiceFeedbackEnabled: true,
+  alertPreferences: DEFAULT_ALERT_PREFERENCES,
 };
 
 const EMPTY_COUNTS: UsageCounts = {
@@ -111,6 +126,41 @@ function validatePreferences(raw: unknown): AccessibilityPreferences {
       typeof raw.hapticAudioFallback === 'boolean'
         ? raw.hapticAudioFallback
         : DEFAULT_PREFERENCES.hapticAudioFallback,
+    voiceFeedbackEnabled:
+      typeof raw.voiceFeedbackEnabled === 'boolean'
+        ? raw.voiceFeedbackEnabled
+        : DEFAULT_PREFERENCES.voiceFeedbackEnabled,
+    alertPreferences: isRecord(raw.alertPreferences)
+      ? {
+          loudSound:
+            typeof raw.alertPreferences.loudSound === 'boolean'
+              ? raw.alertPreferences.loudSound
+              : DEFAULT_ALERT_PREFERENCES.loudSound,
+          suddenImpulse:
+            typeof raw.alertPreferences.suddenImpulse === 'boolean'
+              ? raw.alertPreferences.suddenImpulse
+              : DEFAULT_ALERT_PREFERENCES.suddenImpulse,
+          screenFlash:
+            typeof raw.alertPreferences.screenFlash === 'boolean'
+              ? raw.alertPreferences.screenFlash
+              : DEFAULT_ALERT_PREFERENCES.screenFlash,
+          hapticAlert:
+            typeof raw.alertPreferences.hapticAlert === 'boolean'
+              ? raw.alertPreferences.hapticAlert
+              : DEFAULT_ALERT_PREFERENCES.hapticAlert,
+          spokenAlert:
+            typeof raw.alertPreferences.spokenAlert === 'boolean'
+              ? raw.alertPreferences.spokenAlert
+              : DEFAULT_ALERT_PREFERENCES.spokenAlert,
+          sensitivity:
+            typeof raw.alertPreferences.sensitivity === 'string' &&
+            (VALID_ALERT_SENSITIVITIES as readonly string[]).includes(
+              raw.alertPreferences.sensitivity,
+            )
+              ? (raw.alertPreferences.sensitivity as AlertSensitivity)
+              : DEFAULT_ALERT_PREFERENCES.sensitivity,
+        }
+      : DEFAULT_ALERT_PREFERENCES,
   };
 }
 

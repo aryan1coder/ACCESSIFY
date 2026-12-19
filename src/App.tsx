@@ -4,12 +4,14 @@
  */
 
 import {useCallback, useEffect, useState} from 'react';
+import {OfflineIndicator, PWAInstallPopup} from './components/PWAInstallPrompt';
 import {ToastRegion} from './components/ToastRegion';
 import {AccessibilityProvider, useAccessibility} from './context/AccessibilityContext';
 import {AssistantPage} from './pages/AssistantPage';
 import {BlindModePage} from './pages/BlindModePage';
 import {DashboardPage} from './pages/DashboardPage';
 import {DeafModePage} from './pages/DeafModePage';
+import {FeatureToolPage, type FeatureToolPageId} from './pages/FeatureToolPage';
 import {ImageStudioPage} from './pages/ImageStudioPage';
 import {LandingPage} from './pages/LandingPage';
 import {LiveCaptionsPage} from './pages/LiveCaptionsPage';
@@ -17,6 +19,15 @@ import {ProfilesPage} from './pages/ProfilesPage';
 import {SettingsPage} from './pages/SettingsPage';
 import {TextReaderPage} from './pages/TextReaderPage';
 import type {PageId} from './types';
+
+const FEATURE_TOOL_PAGES: FeatureToolPageId[] = [
+  'find-object',
+  'saved-objects',
+  'whats-changed',
+  'conversation-memory',
+  'document-explainer',
+  'alerts',
+];
 
 const VALID_PAGES: PageId[] = [
   'landing',
@@ -29,6 +40,7 @@ const VALID_PAGES: PageId[] = [
   'captions',
   'assistant',
   'settings',
+  ...FEATURE_TOOL_PAGES,
 ];
 
 function getInitialPage(): PageId {
@@ -39,6 +51,7 @@ function getInitialPage(): PageId {
 
 function AccessifyShell() {
   const [page, setPage] = useState<PageId>(getInitialPage);
+  const [initialFindObjectId, setInitialFindObjectId] = useState<string | null>(null);
   const {preferences, updatePreferences, notify, clearToasts} = useAccessibility();
 
   const navigate = useCallback(
@@ -131,7 +144,20 @@ function AccessifyShell() {
       {page === 'captions' && <LiveCaptionsPage onNavigate={navigate} />}
       {page === 'assistant' && <AssistantPage onNavigate={navigate} />}
       {page === 'settings' && <SettingsPage onNavigate={navigate} />}
+      {FEATURE_TOOL_PAGES.includes(page as FeatureToolPageId) && (
+        <FeatureToolPage
+          page={page as FeatureToolPageId}
+          onNavigate={navigate}
+          initialFindObjectId={initialFindObjectId}
+          onSearchSavedObject={(objectId) => {
+            setInitialFindObjectId(objectId);
+            navigate('find-object');
+          }}
+        />
+      )}
 
+      <PWAInstallPopup suppressPopup={page === 'blind'} />
+      <OfflineIndicator />
       <ToastRegion />
     </>
   );

@@ -84,7 +84,7 @@ export function ProfilesPage({onNavigate}: ProfilesPageProps) {
         <button
           type="button"
           onClick={() => handleSelectProfile('blind')}
-          className="hc-border glass-card group flex min-h-[240px] w-full flex-col justify-between gap-6 rounded-[24px] border border-[var(--border)] bg-[var(--surface)] p-6 sm:p-8 text-left transition-colors hover:border-[var(--accent)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--focus-ring)]"
+          className="hc-border glass-card group flex min-h-[240px] min-w-0 w-full flex-col justify-between gap-6 rounded-[24px] border border-[var(--border)] bg-[var(--surface)] p-6 sm:p-8 text-left transition-colors hover:border-[var(--accent)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--focus-ring)]"
         >
           <div className="space-y-4">
             <span className="inline-flex h-14 w-14 items-center justify-center rounded-[16px] bg-[var(--accent-soft)] text-[var(--accent)]">
@@ -118,7 +118,7 @@ export function ProfilesPage({onNavigate}: ProfilesPageProps) {
         <button
           type="button"
           onClick={() => handleSelectProfile('deaf')}
-          className="hc-border glass-card group flex min-h-[240px] w-full flex-col justify-between gap-6 rounded-[24px] border border-[var(--border)] bg-[var(--surface)] p-6 sm:p-8 text-left transition-colors hover:border-[var(--accent)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--focus-ring)]"
+          className="hc-border glass-card group flex min-h-[240px] min-w-0 w-full flex-col justify-between gap-6 rounded-[24px] border border-[var(--border)] bg-[var(--surface)] p-6 sm:p-8 text-left transition-colors hover:border-[var(--accent)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--focus-ring)]"
         >
           <div className="space-y-4">
             <span className="inline-flex h-14 w-14 items-center justify-center rounded-[16px] bg-[var(--accent-soft)] text-[var(--accent)]">
