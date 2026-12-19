@@ -45,9 +45,12 @@ import {
   type CameraPermissionState,
 } from '../utils/cameraLifecycle';
 import {
+  CameraSceneRequestManager,
+  parseRetryAfterMsClient,
+} from '../utils/cameraRequestOptimizer';
+import {
   captureCompressedFrame,
   formatSceneTimestamp,
-  frameDiffScore,
   isLikelyDuplicateDescription,
 } from '../utils/visionHelpers';
 import {
@@ -157,17 +160,21 @@ export function BlindModePage({onNavigate}: BlindModePageProps) {
   const holdTimerRef = useRef<number | null>(null);
   const holdTickRef = useRef<number | null>(null);
   const holdStartRef = useRef<number>(0);
-  const abortRef = useRef<AbortController | null>(null);
   const qaAbortRef = useRef<AbortController | null>(null);
   const ttsFallbackTimerRef = useRef<number | null>(null);
   const wakeInterimTimerRef = useRef<number | null>(null);
   const resumeListenTimerRef = useRef<number | null>(null);
 
-  const lastSignatureRef = useRef<Uint8Array | null>(null);
+  const sceneManagerRef = useRef<CameraSceneRequestManager<LiveSceneResult>>(
+    new CameraSceneRequestManager<LiveSceneResult>({
+      minFrameDiff: MIN_FRAME_DIFF,
+      minIntervalMs: 2500,
+      cacheTtlMs: 5000,
+    }),
+  );
   const lastSpokenSummaryRef = useRef<string>('');
   const recentObjectsRef = useRef<string[]>([]);
   const extractedTextRef = useRef<string>('');
-  const inFlightSceneRef = useRef(false);
   const inFlightQaRef = useRef(false);
   const handsFreeRef = useRef(true);
   const greetedRef = useRef(false);
@@ -394,18 +401,13 @@ export function BlindModePage({onNavigate}: BlindModePageProps) {
       window.clearInterval(intervalRef.current);
       intervalRef.current = null;
     }
-    if (abortRef.current) {
-      abortRef.current.abort();
-      abortRef.current = null;
-    }
+    sceneManagerRef.current.reset();
     if (qaAbortRef.current) {
       qaAbortRef.current.abort();
       qaAbortRef.current = null;
     }
 
-    inFlightSceneRef.current = false;
     inFlightQaRef.current = false;
-    lastSignatureRef.current = null;
     lastSpokenSummaryRef.current = '';
 
     stopMediaStream(streamRef.current, videoRef.current);
@@ -444,10 +446,7 @@ export function BlindModePage({onNavigate}: BlindModePageProps) {
         window.clearInterval(intervalRef.current);
         intervalRef.current = null;
       }
-      if (abortRef.current) {
-        abortRef.current.abort();
-        abortRef.current = null;
-      }
+      sceneManagerRef.current.reset();
       if (qaAbortRef.current) {
         qaAbortRef.current.abort();
         qaAbortRef.current = null;
@@ -711,7 +710,12 @@ export function BlindModePage({onNavigate}: BlindModePageProps) {
   const analyzeFrame = useCallback(
     async (force = false) => {
       const video = videoRef.current;
-      if (!video || !isActiveRef.current || inFlightSceneRef.current || inFlightQaRef.current) {
+      if (
+        !video ||
+        !isActiveRef.current ||
+        (!force && sceneManagerRef.current.isInFlight()) ||
+        inFlightQaRef.current
+      ) {
         return;
       }
       const vState = voiceMachineRef.current.state;
@@ -731,40 +735,59 @@ export function BlindModePage({onNavigate}: BlindModePageProps) {
       });
       if (!frame || frame.byteSize === 0) return;
 
-      const diff = frameDiffScore(lastSignatureRef.current, frame.signature);
-      if (!force && lastSignatureRef.current !== null && diff < MIN_FRAME_DIFF) {
-        return;
-      }
-
-      lastSignatureRef.current = frame.signature;
-      inFlightSceneRef.current = true;
-      setIsAnalyzing(true);
-
-      const controller = new AbortController();
-      abortRef.current = controller;
+      const contextKey = `${force ? 'detailed' : 'brief'}|${lang}|${facingModeRef.current}`;
 
       try {
-        const response = await fetch('/api/live-scene', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          signal: controller.signal,
-          body: JSON.stringify({
-            imageBase64: frame.dataUrl,
-            mimeType: 'image/jpeg',
-            previousSummary: force ? '' : lastSpokenSummaryRef.current || undefined,
-            recentObjects: recentObjectsRef.current,
-            detailLevel: force ? 'detailed' : 'brief',
-            language: lang,
-          }),
+        const outcome = await sceneManagerRef.current.execute({
+          signature: frame.signature,
+          contextKey,
+          force,
+          abortPreviousOnForce: true,
+          run: async (signal) => {
+            setIsAnalyzing(true);
+            const response = await fetch('/api/live-scene', {
+              method: 'POST',
+              headers: {'Content-Type': 'application/json'},
+              signal,
+              body: JSON.stringify({
+                imageBase64: frame.dataUrl,
+                mimeType: 'image/jpeg',
+                previousSummary: force ? '' : lastSpokenSummaryRef.current || undefined,
+                recentObjects: recentObjectsRef.current,
+                detailLevel: force ? 'detailed' : 'brief',
+                language: lang,
+              }),
+            });
+
+            if (response.status === 429) {
+              const errBody = (await response.json().catch(() => ({}))) as {retryAfter?: string};
+              const retryMs = parseRetryAfterMsClient(
+                response.headers.get('Retry-After') || errBody.retryAfter,
+                12_000,
+              );
+              sceneManagerRef.current.notifyRateLimited(retryMs);
+              throw new Error(`Server returned status 429`);
+            }
+
+            if (!response.ok) {
+              throw new Error(`Server returned status ${response.status}`);
+            }
+
+            return (await response.json()) as LiveSceneResult;
+          },
         });
 
-        if (!response.ok) {
-          throw new Error(`Server returned status ${response.status}`);
+        if (!mountedRef.current || !isActiveRef.current) return;
+        if (
+          outcome.status === 'skipped_in_flight' ||
+          outcome.status === 'skipped_duplicate_frame' ||
+          outcome.status === 'skipped_throttled' ||
+          outcome.status === 'aborted'
+        ) {
+          return;
         }
 
-        const data = (await response.json()) as LiveSceneResult;
-        if (!mountedRef.current || controller.signal.aborted || !isActiveRef.current) return;
-
+        const data = outcome.result;
         recentObjectsRef.current = Array.isArray(data.objects)
           ? data.objects.map((o) => (o.position ? `${o.name} (${o.position})` : o.name)).slice(0, 10)
           : [];
@@ -787,7 +810,7 @@ export function BlindModePage({onNavigate}: BlindModePageProps) {
           return;
         }
 
-        if (summary && (force || (data.shouldSpeak && !isDuplicate))) {
+        if (summary && !outcome.fromCache && (force || (data.shouldSpeak && !isDuplicate))) {
           lastSpokenSummaryRef.current = summary;
           appendTurn('scene', summary);
 
@@ -814,10 +837,6 @@ export function BlindModePage({onNavigate}: BlindModePageProps) {
           speakSafely(msg, {key: 'blind-scene-err', afterSpeak: 'resume-wake', recordInTranscript: true});
         }
       } finally {
-        if (abortRef.current === controller) {
-          abortRef.current = null;
-        }
-        inFlightSceneRef.current = false;
         if (mountedRef.current) {
           setIsAnalyzing(false);
         }
@@ -929,6 +948,7 @@ export function BlindModePage({onNavigate}: BlindModePageProps) {
       const trimmed = rawQuestion.trim();
       if (!trimmed) return;
 
+      sceneManagerRef.current.cancelAll();
       if (qaAbortRef.current) {
         qaAbortRef.current.abort();
       }
@@ -1127,7 +1147,7 @@ export function BlindModePage({onNavigate}: BlindModePageProps) {
         return;
       }
 
-      lastSignatureRef.current = null;
+      sceneManagerRef.current.reset();
       lastSpokenSummaryRef.current = '';
       setCameraStatus('active');
       setIsAutoNarrationPaused(false);

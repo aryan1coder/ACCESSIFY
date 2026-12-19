@@ -33,9 +33,12 @@ import type {
 } from '../types';
 import {copyToClipboard} from '../utils/fileHelpers';
 import {
+  CameraSceneRequestManager,
+  parseRetryAfterMsClient,
+} from '../utils/cameraRequestOptimizer';
+import {
   captureCompressedFrame,
   formatSceneTimestamp,
-  frameDiffScore,
   isLikelyDuplicateDescription,
 } from '../utils/visionHelpers';
 import type {FacingMode} from './LiveCameraPanel';
@@ -129,14 +132,18 @@ export function LiveSceneGuide({
   const mountedRef = useRef<boolean>(true);
   const activeRef = useRef<boolean>(false);
   const startingRef = useRef<boolean>(false);
-  const inFlightRef = useRef<boolean>(false);
+  const sceneManagerRef = useRef<CameraSceneRequestManager<LiveSceneResult>>(
+    new CameraSceneRequestManager<LiveSceneResult>({
+      minFrameDiff: FRAME_DIFF_THRESHOLD,
+      minIntervalMs: 1200,
+      cacheTtlMs: 4000,
+    }),
+  );
   const qaInFlightRef = useRef<boolean>(false);
-  const abortRef = useRef<AbortController | null>(null);
   const qaAbortRef = useRef<AbortController | null>(null);
   const timerRef = useRef<number | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const lastSignatureRef = useRef<Uint8Array | null>(null);
   const lastSpokenSummaryRef = useRef<string>('');
   const latestFrameRef = useRef<{dataUrl: string; mimeType: string} | null>(null);
   const previousSummaryRef = useRef<string>('');
@@ -262,7 +269,7 @@ export function LiveSceneGuide({
         setSamplingPhase('paused-bg');
         return;
       }
-      if (inFlightRef.current) return;
+      if (!force && sceneManagerRef.current.isInFlight()) return;
 
       const video = videoRef.current;
       if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
@@ -282,89 +289,109 @@ export function LiveSceneGuide({
         return;
       }
 
-      if (!force && lastSignatureRef.current !== null) {
-        const diff = frameDiffScore(lastSignatureRef.current, captured.signature);
-        if (diff < FRAME_DIFF_THRESHOLD) {
-          if (mountedRef.current) {
-            setSkippedCount((prev) => prev + 1);
-            setSamplingPhase('skipped');
-          }
-          scheduleNextTick(intervalMsRef.current);
-          return;
-        }
-      }
-
       latestFrameRef.current = {
         dataUrl: captured.dataUrl,
         mimeType: 'image/jpeg',
       };
 
-      const controller = new AbortController();
-      abortRef.current = controller;
-      inFlightRef.current = true;
-      setSamplingPhase('analyzing');
+      const targetDetail = detailOverride ?? detailLevelRef.current;
+      const contextKey = `${targetDetail}|${facingModeRef.current}|${previousSummaryRef.current.slice(0, 80)}`;
+      let nextTickDelay = intervalMsRef.current;
 
       try {
-        const response = await fetch('/api/live-scene', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          signal: controller.signal,
-          body: JSON.stringify({
-            imageBase64: captured.dataUrl,
-            mimeType: 'image/jpeg',
-            previousSummary: force ? '' : previousSummaryRef.current,
-            recentObjects: recentObjectsRef.current,
-            detailLevel: detailOverride ?? detailLevelRef.current,
-          }),
+        const outcome = await sceneManagerRef.current.execute({
+          signature: captured.signature,
+          contextKey,
+          force,
+          abortPreviousOnForce: true,
+          run: async (signal) => {
+            setSamplingPhase('analyzing');
+            const response = await fetch('/api/live-scene', {
+              method: 'POST',
+              headers: {'Content-Type': 'application/json'},
+              signal,
+              body: JSON.stringify({
+                imageBase64: captured.dataUrl,
+                mimeType: 'image/jpeg',
+                previousSummary: force ? '' : previousSummaryRef.current,
+                recentObjects: recentObjectsRef.current,
+                detailLevel: targetDetail,
+              }),
+            });
+
+            const data = await response.json().catch(() => ({}));
+            if (response.status === 429) {
+              const retryMs = parseRetryAfterMsClient(
+                response.headers.get('Retry-After') ||
+                  (typeof data.retryAfter === 'string' ? data.retryAfter : undefined),
+                12_000,
+              );
+              sceneManagerRef.current.notifyRateLimited(retryMs);
+              nextTickDelay = Math.max(intervalMsRef.current, retryMs);
+            }
+
+            if (!response.ok) {
+              throw new Error(
+                typeof data.error === 'string' && data.error
+                  ? data.error
+                  : 'Live scene analysis failed. Please try again.',
+              );
+            }
+
+            const confidence: LiveSceneConfidence =
+              data.confidence === 'high' || data.confidence === 'medium' || data.confidence === 'low'
+                ? data.confidence
+                : 'low';
+
+            const objects: LiveSceneObject[] = Array.isArray(data.objects)
+              ? data.objects
+                  .filter((o: unknown): o is Record<string, unknown> => typeof o === 'object' && o !== null)
+                  .map((o: Record<string, unknown>) => ({
+                    name: typeof o.name === 'string' ? o.name : '',
+                    position: typeof o.position === 'string' ? o.position : '',
+                    confidence:
+                      o.confidence === 'high' || o.confidence === 'medium' || o.confidence === 'low'
+                        ? o.confidence
+                        : 'low',
+                  }))
+                  .filter((o: LiveSceneObject) => o.name.length > 0)
+                  .slice(0, 8)
+              : [];
+
+            return {
+              summary: typeof data.summary === 'string' ? data.summary : 'No significant change visible.',
+              hasMeaningfulChange: data.hasMeaningfulChange === true,
+              confidence,
+              objects,
+              newObservations: Array.isArray(data.newObservations)
+                ? data.newObservations.filter((s: unknown): s is string => typeof s === 'string').slice(0, 6)
+                : [],
+              textDetected: typeof data.textDetected === 'string' ? data.textDetected : '',
+              visibilityNote: typeof data.visibilityNote === 'string' ? data.visibilityNote : '',
+              shouldSpeak: data.shouldSpeak === true,
+            };
+          },
         });
 
-        const data = await response.json().catch(() => ({}));
-        if (!mountedRef.current || !activeRef.current || controller.signal.aborted) return;
+        if (!mountedRef.current || !activeRef.current) return;
 
-        if (!response.ok) {
-          throw new Error(
-            typeof data.error === 'string' && data.error
-              ? data.error
-              : 'Live scene analysis failed. Please try again.',
-          );
+        if (outcome.status === 'skipped_duplicate_frame') {
+          setSkippedCount((prev) => prev + 1);
+          setSamplingPhase('skipped');
+          return;
+        }
+        if (outcome.status === 'skipped_throttled') {
+          nextTickDelay = Math.max(intervalMsRef.current, outcome.waitMs);
+          setSamplingPhase('ready');
+          return;
+        }
+        if (outcome.status === 'skipped_in_flight' || outcome.status === 'aborted') {
+          return;
         }
 
-        const confidence: LiveSceneConfidence =
-          data.confidence === 'high' || data.confidence === 'medium' || data.confidence === 'low'
-            ? data.confidence
-            : 'low';
-
-        const objects: LiveSceneObject[] = Array.isArray(data.objects)
-          ? data.objects
-              .filter((o: unknown): o is Record<string, unknown> => typeof o === 'object' && o !== null)
-              .map((o: Record<string, unknown>) => ({
-                name: typeof o.name === 'string' ? o.name : '',
-                position: typeof o.position === 'string' ? o.position : '',
-                confidence:
-                  o.confidence === 'high' || o.confidence === 'medium' || o.confidence === 'low'
-                    ? o.confidence
-                    : 'low',
-              }))
-              .filter((o: LiveSceneObject) => o.name.length > 0)
-              .slice(0, 8)
-          : [];
-
-        const sceneResult: LiveSceneResult = {
-          summary: typeof data.summary === 'string' ? data.summary : 'No significant change visible.',
-          hasMeaningfulChange: data.hasMeaningfulChange === true,
-          confidence,
-          objects,
-          newObservations: Array.isArray(data.newObservations)
-            ? data.newObservations.filter((s: unknown): s is string => typeof s === 'string').slice(0, 6)
-            : [],
-          textDetected: typeof data.textDetected === 'string' ? data.textDetected : '',
-          visibilityNote: typeof data.visibilityNote === 'string' ? data.visibilityNote : '',
-          shouldSpeak: data.shouldSpeak === true,
-        };
-
+        const sceneResult = outcome.result;
         consecutiveErrorsRef.current = 0;
         pausedForErrorRef.current = false;
-        lastSignatureRef.current = captured.signature;
         previousSummaryRef.current = sceneResult.summary;
         recentObjectsRef.current = sceneResult.objects
           .map((o) => (o.position ? `${o.name} (${o.position})` : o.name))
@@ -375,7 +402,7 @@ export function LiveSceneGuide({
         setCurrentScene(sceneResult);
         setSamplingPhase('ready');
 
-        if (sceneResult.hasMeaningfulChange || force || sceneResult.visibilityNote) {
+        if (!outcome.fromCache && (sceneResult.hasMeaningfulChange || force || sceneResult.visibilityNote)) {
           const item: LiveSceneHistoryItem = {
             id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
             timestamp: formatSceneTimestamp(),
@@ -390,7 +417,7 @@ export function LiveSceneGuide({
         const isDuplicate =
           !force && isLikelyDuplicateDescription(lastSpokenSummaryRef.current, sceneResult.summary);
 
-        if (!voicePausedRef.current) {
+        if (!voicePausedRef.current && !outcome.fromCache) {
           if (force) {
             if (sceneResult.confidence === 'low' && speakOnLowConfidence) {
               const honestMsg = sceneResult.visibilityNote
@@ -421,12 +448,7 @@ export function LiveSceneGuide({
           }
         }
       } catch (err) {
-        if (
-          controller.signal.aborted ||
-          (err instanceof Error && err.name === 'AbortError') ||
-          !mountedRef.current ||
-          !activeRef.current
-        ) {
+        if ((err instanceof Error && err.name === 'AbortError') || !mountedRef.current || !activeRef.current) {
           return;
         }
 
@@ -451,17 +473,13 @@ export function LiveSceneGuide({
           onNotifyRef.current(message, 'error');
         }
       } finally {
-        if (abortRef.current === controller) {
-          abortRef.current = null;
-        }
-        inFlightRef.current = false;
         if (
           mountedRef.current &&
           activeRef.current &&
           !pausedForErrorRef.current &&
           !(typeof document !== 'undefined' && document.hidden)
         ) {
-          scheduleNextTick(intervalMsRef.current);
+          scheduleNextTick(nextTickDelay);
         }
       }
     },
@@ -478,13 +496,9 @@ export function LiveSceneGuide({
       startingRef.current = false;
       pausedForErrorRef.current = false;
       consecutiveErrorsRef.current = 0;
-      inFlightRef.current = false;
       clearScheduledTick();
+      sceneManagerRef.current.reset();
 
-      if (abortRef.current) {
-        abortRef.current.abort();
-        abortRef.current = null;
-      }
       if (qaAbortRef.current) {
         qaAbortRef.current.abort();
         qaAbortRef.current = null;
@@ -533,10 +547,7 @@ export function LiveSceneGuide({
       pausedForErrorRef.current = false;
       consecutiveErrorsRef.current = 0;
       clearScheduledTick();
-      if (abortRef.current) {
-        abortRef.current.abort();
-        abortRef.current = null;
-      }
+      sceneManagerRef.current.reset();
       stopStreamTracks();
       setLiveStatus('starting');
       setSamplingPhase('idle');
@@ -585,7 +596,7 @@ export function LiveSceneGuide({
         }
 
         activeRef.current = true;
-        lastSignatureRef.current = null;
+        sceneManagerRef.current.invalidateCache();
         setLiveStatus('active');
         setSamplingPhase('ready');
         void refreshDevices();
@@ -684,10 +695,7 @@ export function LiveSceneGuide({
       activeRef.current = false;
       sessionLoggedRef.current = false;
       clearScheduledTick();
-      if (abortRef.current) {
-        abortRef.current.abort();
-        abortRef.current = null;
-      }
+      sceneManagerRef.current.reset();
       if (qaAbortRef.current) {
         qaAbortRef.current.abort();
         qaAbortRef.current = null;

@@ -1,9 +1,21 @@
 import dotenv from 'dotenv';
+import crypto from 'crypto';
 import express, {type NextFunction, type Request, type Response} from 'express';
 import path from 'path';
 import fs from 'fs';
 import {fileURLToPath} from 'url';
 import {GoogleGenAI, type Interactions} from '@google/genai';
+import {
+  createDefaultModelRegistry,
+  FEATURE_ROUTING_CHAINS,
+  type ApiEndpointType,
+  type FeatureKey,
+  type InputModality,
+} from './server/ai/modelRegistry.ts';
+import {
+  AllModelsUnavailableError,
+  ModelRouter,
+} from './server/ai/modelRouter.ts';
 
 dotenv.config();
 
@@ -19,8 +31,8 @@ const MAX_LIVE_FRAME_BYTES = 2 * 1024 * 1024;
 const MAX_PDF_BYTES = 3 * 1024 * 1024;
 const MAX_IMAGE_DIMENSION = 8192;
 const MAX_QUESTION_LEN = 1000;
-const MODEL_NAME = (process.env.GEMINI_MODEL || '').trim() || 'gemini-helium';
-const FALLBACK_MODEL = (process.env.GEMINI_FALLBACK_MODEL || '').trim();
+const MODEL_NAME = 'gemini-3.8-flash';
+const TEXT_PRIMARY_MODEL = 'gemini-3.5-flash-lite';
 const AI_CLIENT_HEADERS = {'User-Agent': 'aistudio-build'};
 const INTERACTION_REQUEST_OPTIONS = {headers: AI_CLIENT_HEADERS};
 
@@ -503,44 +515,32 @@ function mapGeminiError(err: unknown, attemptedModel: string = MODEL_NAME): Mapp
 }
 
 function sendMappedError(res: Response, err: unknown, attemptedModel: string = MODEL_NAME): void {
+  if (err instanceof AllModelsUnavailableError) {
+    if (err.retryAfter) {
+      const numericSec = Number.parseInt(err.retryAfter, 10);
+      if (Number.isFinite(numericSec) && numericSec > 0) {
+        res.setHeader('Retry-After', String(numericSec));
+      }
+    }
+    res.status(err.status).json({
+      error: err.message,
+      code: err.code,
+      ...(err.retryAfter ? {retryAfter: err.retryAfter} : {}),
+    });
+    return;
+  }
   const mapped = mapGeminiError(err, attemptedModel);
+  if (mapped.status === 429 && mapped.retryAfter) {
+    const numericSec = Number.parseInt(mapped.retryAfter, 10);
+    if (Number.isFinite(numericSec) && numericSec > 0) {
+      res.setHeader('Retry-After', String(numericSec));
+    }
+  }
   res.status(mapped.status).json({
     error: mapped.message,
     code: mapped.code,
     ...(mapped.retryAfter ? {retryAfter: mapped.retryAfter} : {}),
   });
-}
-
-async function withRetry<T>(fn: () => Promise<T>, attempts = 2): Promise<T> {
-  let lastError: unknown;
-  for (let i = 0; i <= attempts; i++) {
-    try {
-      return await fn();
-    } catch (err) {
-      lastError = err;
-      // Never retry 429 quota/rate-limit errors — fail fast.
-      if (isQuotaOrRateLimitError(err)) {
-        throw err;
-      }
-      const status = getErrorStatus(err);
-      const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
-      const isTransient =
-        status === 503 ||
-        status === 504 ||
-        msg.includes('503') ||
-        msg.includes('504') ||
-        msg.includes('unavailable') ||
-        msg.includes('timeout') ||
-        msg.includes('econnreset') ||
-        msg.includes('etimedout') ||
-        msg.includes('eai_again');
-      if (!isTransient || i === attempts) {
-        throw err;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 400 * Math.pow(2, i)));
-    }
-  }
-  throw lastError;
 }
 
 type ModelInteractionParams = Omit<
@@ -549,50 +549,73 @@ type ModelInteractionParams = Omit<
 >;
 type InteractionResult = {output_text?: string | null};
 
-async function createInteractionWithFallback(
-  ai: GoogleGenAI,
-  params: ModelInteractionParams,
-  context: string,
-): Promise<{interaction: InteractionResult; modelUsed: string}> {
-  const runModel = (model: string): Promise<InteractionResult> =>
-    withRetry(() =>
-      ai.interactions.create(
-        {
-          ...params,
-          model,
-          store: false,
-        },
-        INTERACTION_REQUEST_OPTIONS,
-      ),
-    );
-
-  try {
-    const interaction = await runModel(MODEL_NAME);
-    return {interaction, modelUsed: MODEL_NAME};
-  } catch (err) {
-    if (FALLBACK_MODEL && FALLBACK_MODEL !== MODEL_NAME && isQuotaOrRateLimitError(err)) {
-      const status = getErrorStatus(err) ?? 429;
-      console.warn(
-        `${context}: model "${MODEL_NAME}" returned status ${status}; retrying once with fallback model "${FALLBACK_MODEL}".`,
-      );
-      try {
-        const interaction = await runModel(FALLBACK_MODEL);
-        return {interaction, modelUsed: FALLBACK_MODEL};
-      } catch (fallbackErr) {
-        const wrapped = new Error(fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr));
-        Object.assign(wrapped, {
-          status: getErrorStatus(fallbackErr),
-          name: fallbackErr instanceof Error ? fallbackErr.name : 'Error',
-          _attemptedModel: FALLBACK_MODEL,
-        });
-        throw wrapped;
-      }
-    }
-    throw err;
+function computeDedupKey(feature: FeatureKey, parts: Array<string | undefined>): string {
+  const hash = crypto.createHash('sha256');
+  hash.update(feature);
+  for (const part of parts) {
+    hash.update('|');
+    hash.update(part || '');
   }
+  return `${feature}:${hash.digest('hex').slice(0, 24)}`;
+}
+
+function estimateApproxTokens(parts: Array<string | undefined>, mediaCount = 0): number {
+  const chars = parts.reduce((acc, p) => acc + (p ? p.length : 0), 0);
+  return Math.max(10, Math.ceil(chars / 4) + mediaCount * 258);
+}
+
+async function executeRoutedInteraction(
+  router: ModelRouter,
+  ai: GoogleGenAI,
+  options: {
+    feature: FeatureKey;
+    requiredInputModalities: InputModality[];
+    dedupKey?: string;
+    estimatedInputTokens?: number;
+    params: ModelInteractionParams;
+    context: string;
+    perAttemptTimeoutMs?: number;
+  },
+): Promise<{interaction: InteractionResult; modelUsed: string; fallbackUsed: boolean; deduplicated: boolean}> {
+  const routed = await router.execute<InteractionResult>({
+    feature: options.feature,
+    requiredEndpointType: 'interactions',
+    requiredInputModalities: options.requiredInputModalities,
+    requiredOutputModalities: ['text'],
+    dedupKey: options.dedupKey,
+    estimatedInputTokens: options.estimatedInputTokens,
+    invoke: async (modelId) =>
+      withTimeout(
+        ai.interactions.create(
+          {
+            ...options.params,
+            model: modelId,
+            store: false,
+          },
+          INTERACTION_REQUEST_OPTIONS,
+        ),
+        options.perAttemptTimeoutMs ?? 30_000,
+      ),
+  });
+
+  if (routed.fallbackUsed) {
+    console.warn(
+      `${options.context}: feature "${options.feature}" succeeded via fallback model "${routed.modelUsed}" (attempted: ${routed.attemptedModels.join(' -> ')}).`,
+    );
+  }
+
+  return {
+    interaction: routed.result,
+    modelUsed: routed.modelUsed,
+    fallbackUsed: routed.fallbackUsed,
+    deduplicated: routed.deduplicated,
+  };
 }
 
 function getAttemptedModel(err: unknown): string {
+  if (err instanceof AllModelsUnavailableError) {
+    return err.lastAttemptedModel;
+  }
   if (err && typeof err === 'object' && '_attemptedModel' in err) {
     const m = (err as {_attemptedModel?: unknown})._attemptedModel;
     if (typeof m === 'string' && m.trim()) {
@@ -908,9 +931,25 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs = 45_000): Promise<
   }
 }
 
-export function createApiApp(): express.Express {
+export interface CreateApiAppOptions {
+  router?: ModelRouter;
+  aiClientFactory?: () => GoogleGenAI | null;
+}
+
+export function createApiApp(options: CreateApiAppOptions = {}): express.Express {
   const app = express();
   app.use(express.json({limit: '14mb'}));
+
+  const router =
+    options.router ??
+    new ModelRouter({
+      registry: createDefaultModelRegistry({
+        enableNeonVerified: process.env.GEMINI_ENABLE_NEON_VERIFIED === 'true',
+        enableDuplexLiveInteractions: process.env.GEMINI_ENABLE_DUPLEX_LIVE_INTERACTIONS === 'true',
+        enableDecisionApi: process.env.GEMINI_ENABLE_DECISION_API === 'true',
+      }),
+    });
+  const resolveAiClient = options.aiClientFactory ?? getAiClient;
 
   // Return clean JSON for oversized or malformed JSON request bodies
   app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
@@ -973,9 +1012,15 @@ export function createApiApp(): express.Express {
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
       status: 'ok',
-      configured: getAiClient() !== null,
+      configured: resolveAiClient() !== null,
       model: MODEL_NAME,
-      fallbackConfigured: Boolean(FALLBACK_MODEL && FALLBACK_MODEL !== MODEL_NAME),
+      textModel: TEXT_PRIMARY_MODEL,
+      fallbackConfigured: true,
+      routing: {
+        vision: FEATURE_ROUTING_CHAINS.live_scene,
+        text: FEATURE_ROUTING_CHAINS.text_qa,
+        liveAudio: FEATURE_ROUTING_CHAINS.live_audio,
+      },
       capabilities: {
         photoUnderstanding: true,
         liveSceneGuide: true,
@@ -985,12 +1030,53 @@ export function createApiApp(): express.Express {
         whatsChanged: true,
         conversationSummary: true,
         documentExplainer: true,
+        multiModelRouter: true,
       },
     });
   });
 
+  app.get('/api/admin/ai-usage', (req: Request, res: Response) => {
+    const adminToken = (process.env.ADMIN_MONITORING_TOKEN || '').trim();
+    if (adminToken) {
+      const authHeader = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+      const headerToken =
+        typeof req.headers['x-admin-token'] === 'string' ? req.headers['x-admin-token'].trim() : '';
+      if (authHeader !== adminToken && headerToken !== adminToken) {
+        res.status(401).json({error: 'Admin monitoring authorization required.', code: 'UNAUTHORIZED'});
+        return;
+      }
+    }
+    res.json(router.getMonitoringSnapshot());
+  });
+
+  app.post('/api/live-audio/plan', assistantLimiter, (req: Request, res: Response) => {
+    const {preferredEndpointType, requireAudioOutput} = req.body ?? {};
+    const validEndpoints = new Set<ApiEndpointType>(['live_connect', 'live_interactions']);
+    if (
+      preferredEndpointType !== undefined &&
+      (typeof preferredEndpointType !== 'string' || !validEndpoints.has(preferredEndpointType as ApiEndpointType))
+    ) {
+      res.status(400).json({
+        error: 'Invalid preferredEndpointType. Expected "live_connect" or "live_interactions".',
+        code: 'INVALID_REQUEST',
+      });
+      return;
+    }
+
+    try {
+      const plan = router.planLiveAudioRoute({
+        preferredEndpointType: preferredEndpointType as ApiEndpointType | undefined,
+        requireAudioOutput: requireAudioOutput === true,
+      });
+      res.json(plan);
+    } catch (err) {
+      logSafeError('Live audio routing plan failed', err);
+      sendMappedError(res, err, 'gemini-live-1');
+    }
+  });
+
   app.post('/api/analyze-image', analyzeImageLimiter, async (req: Request, res: Response) => {
-    const ai = getAiClient();
+    const ai = resolveAiClient();
     if (!ai) {
       res.status(503).json({
         error:
@@ -1018,9 +1104,17 @@ export function createApiApp(): express.Express {
     try {
       const safeName = typeof fileName === 'string' ? fileName.slice(0, 120) : 'uploaded image';
       const isCamera = source === 'camera';
-      const {interaction} = await createInteractionWithFallback(
-        ai,
-        {
+      const promptText = isCamera
+        ? `Analyze this captured live camera frame (${safeName}) for a blind or low-vision user. Provide a short summary, detailed visual description, important objects with approximate positions, surroundings, explicit relativePositions (left/right/above/below/foreground/background), exact visible text via OCR, potential obstacles or accessibility-relevant observations, uncertainty notes for anything unclear, concise visual context based only on what is visible, and WCAG alt text.`
+        : `Analyze this image (${safeName}) for someone using a screen reader. Provide a short description, detailed description, key objects with approximate positions, surroundings, explicit relativePositions (left/right/above/below/foreground/background), exact extracted text, accessibility observations, uncertainty notes for anything unclear, practical visual context, and concise WCAG alt text.`;
+
+      const {interaction} = await executeRoutedInteraction(router, ai, {
+        feature: 'image_understanding',
+        requiredInputModalities: ['image', 'text'],
+        dedupKey: computeDedupKey('image_understanding', [data, safeName, String(isCamera)]),
+        estimatedInputTokens: estimateApproxTokens([promptText], 1),
+        context: 'Image analysis',
+        params: {
           system_instruction:
             'You are an accessibility vision specialist helping blind and low-vision users understand images independently. ' +
             'Transcribe every clearly legible word or number on signs, labels, screens, or documents in extractedText. ' +
@@ -1034,9 +1128,7 @@ export function createApiApp(): express.Express {
             },
             {
               type: 'text',
-              text: isCamera
-                ? `Analyze this captured live camera frame (${safeName}) for a blind or low-vision user. Provide a short summary, detailed visual description, important objects with approximate positions, surroundings, explicit relativePositions (left/right/above/below/foreground/background), exact visible text via OCR, potential obstacles or accessibility-relevant observations, uncertainty notes for anything unclear, concise visual context based only on what is visible, and WCAG alt text.`
-                : `Analyze this image (${safeName}) for someone using a screen reader. Provide a short description, detailed description, key objects with approximate positions, surroundings, explicit relativePositions (left/right/above/below/foreground/background), exact extracted text, accessibility observations, uncertainty notes for anything unclear, practical visual context, and concise WCAG alt text.`,
+              text: promptText,
             },
           ],
           response_format: {
@@ -1046,8 +1138,7 @@ export function createApiApp(): express.Express {
           },
           generation_config: {thinking_level: 'low'},
         },
-        'Image analysis',
-      );
+      });
 
       const rawText = interaction.output_text?.trim();
       if (!rawText) {
@@ -1075,7 +1166,7 @@ export function createApiApp(): express.Express {
   });
 
   app.post('/api/live-scene', liveSceneLimiter, async (req: Request, res: Response) => {
-    const ai = getAiClient();
+    const ai = resolveAiClient();
     if (!ai) {
       res.status(503).json({
         error:
@@ -1136,9 +1227,20 @@ export function createApiApp(): express.Express {
           : 'Compare the current frame against the prior context. Focus on newly observed objects, text, or meaningful scene changes. If unchanged, set hasMeaningfulChange to false, shouldSpeak to false, and summary to "No significant change visible."',
       );
 
-      const {interaction} = await createInteractionWithFallback(
-        ai,
-        {
+      const promptText = contextLines.join('\n');
+      const {interaction} = await executeRoutedInteraction(router, ai, {
+        feature: 'live_scene',
+        requiredInputModalities: ['image', 'text'],
+        dedupKey: computeDedupKey('live_scene', [
+          data,
+          safePreviousSummary,
+          safeDetailLevel,
+          isHindi ? 'hi' : 'en',
+        ]),
+        estimatedInputTokens: estimateApproxTokens([promptText], 1),
+        context: 'Live scene analysis',
+        perAttemptTimeoutMs: 22_000,
+        params: {
           system_instruction:
             'You are a concise, calm Live Scene Guide giving spoken visual observations to a blind or low-vision user from periodic camera frames. ' +
             'Prioritize clarity, spatial position cues (left, right, center, ahead, foreground, background), and meaningful changes over repeating static details. ' +
@@ -1152,7 +1254,7 @@ export function createApiApp(): express.Express {
             },
             {
               type: 'text',
-              text: contextLines.join('\n'),
+              text: promptText,
             },
           ],
           response_format: {
@@ -1162,8 +1264,7 @@ export function createApiApp(): express.Express {
           },
           generation_config: {thinking_level: 'low'},
         },
-        'Live scene analysis',
-      );
+      });
 
       const rawText = interaction.output_text?.trim();
       if (!rawText) {
@@ -1222,7 +1323,7 @@ export function createApiApp(): express.Express {
   });
 
   app.post('/api/vision-question', visionQuestionLimiter, async (req: Request, res: Response) => {
-    const ai = getAiClient();
+    const ai = resolveAiClient();
     if (!ai) {
       res.status(503).json({
         error:
@@ -1332,15 +1433,28 @@ export function createApiApp(): express.Express {
       }
       contextParts.push(`User question:\n${trimmedQuestion}`);
 
+      const joinedContext = contextParts.join('\n\n');
       const inputBlocks: Array<{type: 'image'; mime_type: string; data: string} | {type: 'text'; text: string}> = [];
       if (validImageBlock) {
         inputBlocks.push(validImageBlock);
       }
-      inputBlocks.push({type: 'text', text: contextParts.join('\n\n')});
+      inputBlocks.push({type: 'text', text: joinedContext});
 
-      const {interaction} = await createInteractionWithFallback(
-        ai,
-        {
+      const routeFeature: FeatureKey = validImageBlock ? 'image_understanding' : 'text_qa';
+      const requiredModalities: InputModality[] = validImageBlock ? ['image', 'text'] : ['text'];
+
+      const {interaction} = await executeRoutedInteraction(router, ai, {
+        feature: routeFeature,
+        requiredInputModalities: requiredModalities,
+        dedupKey: computeDedupKey(routeFeature, [
+          trimmedQuestion,
+          validImageBlock ? validImageBlock.data : '',
+          safeSceneSummary,
+          isHindi ? 'hi' : 'en',
+        ]),
+        estimatedInputTokens: estimateApproxTokens([joinedContext], validImageBlock ? 1 : 0),
+        context: 'Vision question',
+        params: {
           system_instruction:
             'You answer follow-up visual questions for blind and low-vision users strictly from the provided image and/or scene context. ' +
             styleInstruction +
@@ -1355,8 +1469,7 @@ export function createApiApp(): express.Express {
           },
           generation_config: {thinking_level: 'low'},
         },
-        'Vision question',
-      );
+      });
 
       const rawText = interaction.output_text?.trim();
       if (!rawText) {
@@ -1380,7 +1493,7 @@ export function createApiApp(): express.Express {
   });
 
   app.post('/api/extract-document', extractDocumentLimiter, async (req: Request, res: Response) => {
-    const ai = getAiClient();
+    const ai = resolveAiClient();
     if (!ai) {
       res.status(503).json({
         error:
@@ -1411,9 +1524,14 @@ export function createApiApp(): express.Express {
 
     try {
       const safeName = typeof fileName === 'string' ? fileName.slice(0, 120) : 'document.pdf';
-      const {interaction} = await createInteractionWithFallback(
-        ai,
-        {
+      const promptText = `Extract all readable text from "${safeName}" in proper reading order for audio playback.`;
+      const {interaction} = await executeRoutedInteraction(router, ai, {
+        feature: 'document_explanation',
+        requiredInputModalities: ['pdf', 'text'],
+        dedupKey: computeDedupKey('document_explanation', [data, safeName]),
+        estimatedInputTokens: estimateApproxTokens([promptText], 2),
+        context: 'Document extraction',
+        params: {
           system_instruction:
             'You are a document accessibility extractor. Transcribe the readable text from the PDF cleanly in natural reading order so a text-to-speech engine can read it smoothly. ' +
             'Use plain paragraphs separated by blank lines. Do not add markdown asterisks, code fences, or commentary before or after the extracted text. ' +
@@ -1426,13 +1544,12 @@ export function createApiApp(): express.Express {
             },
             {
               type: 'text',
-              text: `Extract all readable text from "${safeName}" in proper reading order for audio playback.`,
+              text: promptText,
             },
           ],
           generation_config: {thinking_level: 'low'},
         },
-        'Document extraction',
-      );
+      });
 
       const text = interaction.output_text?.trim();
       if (!text) {
@@ -1448,7 +1565,7 @@ export function createApiApp(): express.Express {
   });
 
   app.post('/api/assistant', assistantLimiter, async (req: Request, res: Response) => {
-    const ai = getAiClient();
+    const ai = resolveAiClient();
     if (!ai) {
       res.status(503).json({
         error:
@@ -1542,15 +1659,26 @@ export function createApiApp(): express.Express {
       }
       inputBlocks.push({type: 'text', text: finalUserText});
 
-      const {interaction} = await createInteractionWithFallback(
-        ai,
-        {
-          system_instruction: systemParts.join('\n\n'),
+      const assistantFeature: FeatureKey = validImageBlock ? 'image_understanding' : 'assistant_general';
+      const assistantModalities: InputModality[] = validImageBlock ? ['image', 'text'] : ['text'];
+      const sysJoined = systemParts.join('\n\n');
+
+      const {interaction} = await executeRoutedInteraction(router, ai, {
+        feature: assistantFeature,
+        requiredInputModalities: assistantModalities,
+        dedupKey: computeDedupKey(assistantFeature, [
+          finalUserText,
+          validImageBlock ? validImageBlock.data : '',
+          simpleLanguage ? 'simple' : 'std',
+        ]),
+        estimatedInputTokens: estimateApproxTokens([sysJoined, finalUserText], validImageBlock ? 1 : 0),
+        context: 'Assistant request',
+        params: {
+          system_instruction: sysJoined,
           input: inputBlocks,
           generation_config: {thinking_level: 'low'},
         },
-        'Assistant request',
-      );
+      });
 
       const reply = interaction.output_text?.trim();
       if (!reply) {
@@ -1568,7 +1696,7 @@ export function createApiApp(): express.Express {
   /* ==================== ACCESSIFY 2.0 ENDPOINTS ==================== */
 
   app.post('/api/find-object', findObjectLimiter, async (req: Request, res: Response) => {
-    const ai = getAiClient();
+    const ai = resolveAiClient();
     if (!ai) {
       res.status(503).json({
         error:
@@ -1648,9 +1776,18 @@ export function createApiApp(): express.Express {
         .join('\n');
 
       const {interaction} = await withTimeout(
-        createInteractionWithFallback(
-          ai,
-          {
+        executeRoutedInteraction(router, ai, {
+          feature: 'find_object',
+          requiredInputModalities: ['image', 'text'],
+          dedupKey: computeDedupKey('find_object', [
+            safeName,
+            refParts.data,
+            sceneParts.data,
+            isHindi ? 'hi' : 'en',
+          ]),
+          estimatedInputTokens: estimateApproxTokens([promptLines], 2),
+          context: 'Find object search',
+          params: {
             system_instruction:
               'You are ACCESSIFY Find My Object assistant helping blind, low-vision, and deaf users locate personal belongings by comparing a saved reference photo against a live camera frame. ' +
               VISION_SAFETY_INSTRUCTIONS,
@@ -1666,8 +1803,7 @@ export function createApiApp(): express.Express {
             },
             generation_config: {thinking_level: 'low'},
           },
-          'Find object search',
-        ),
+        }),
       );
 
       const rawText = interaction.output_text?.trim();
@@ -1697,7 +1833,7 @@ export function createApiApp(): express.Express {
   });
 
   app.post('/api/compare-scenes', compareScenesLimiter, async (req: Request, res: Response) => {
-    const ai = getAiClient();
+    const ai = resolveAiClient();
     if (!ai) {
       res.status(503).json({
         error:
@@ -1759,9 +1895,17 @@ export function createApiApp(): express.Express {
       ].join('\n');
 
       const {interaction} = await withTimeout(
-        createInteractionWithFallback(
-          ai,
-          {
+        executeRoutedInteraction(router, ai, {
+          feature: 'whats_changed',
+          requiredInputModalities: ['image', 'text'],
+          dedupKey: computeDedupKey('whats_changed', [
+            beforeParts.data,
+            afterParts.data,
+            isHindi ? 'hi' : 'en',
+          ]),
+          estimatedInputTokens: estimateApproxTokens([prompt], 2),
+          context: 'Scene comparison',
+          params: {
             system_instruction:
               'You are ACCESSIFY What’s Changed visual comparison assistant. Never invent changes or claim exact metric distance. ' +
               VISION_SAFETY_INSTRUCTIONS,
@@ -1777,8 +1921,7 @@ export function createApiApp(): express.Express {
             },
             generation_config: {thinking_level: 'low'},
           },
-          'Scene comparison',
-        ),
+        }),
       );
 
       const rawText = interaction.output_text?.trim();
@@ -1822,7 +1965,7 @@ export function createApiApp(): express.Express {
   });
 
   app.post('/api/summarize-conversation', assistantLimiter, async (req: Request, res: Response) => {
-    const ai = getAiClient();
+    const ai = resolveAiClient();
     if (!ai) {
       res.status(503).json({
         error:
@@ -1862,17 +2005,22 @@ export function createApiApp(): express.Express {
     const isHindi = language === 'hi' || language === 'hi-IN';
 
     try {
+      const summaryPrompt = `Summarize this conversation transcript:\n\n${joined}`;
       const {interaction} = await withTimeout(
-        createInteractionWithFallback(
-          ai,
-          {
+        executeRoutedInteraction(router, ai, {
+          feature: 'conversation_summary',
+          requiredInputModalities: ['text'],
+          dedupKey: computeDedupKey('conversation_summary', [joined, isHindi ? 'hi' : 'en']),
+          estimatedInputTokens: estimateApproxTokens([summaryPrompt], 0),
+          context: 'Conversation summary',
+          params: {
             system_instruction:
               'You summarize real-time spoken transcripts cleanly for deaf, hard-of-hearing, and blind users. ' +
               'Extract only facts actually stated in the transcript. Never invent speaker identities or action items. ' +
               (isHindi
                 ? 'Respond in simple, clear Hindi (Devanagari script).'
                 : 'Respond in clear, plain English.'),
-            input: `Summarize this conversation transcript:\n\n${joined}`,
+            input: summaryPrompt,
             response_format: {
               type: 'text',
               mime_type: 'application/json',
@@ -1880,8 +2028,7 @@ export function createApiApp(): express.Express {
             },
             generation_config: {thinking_level: 'low'},
           },
-          'Conversation summary',
-        ),
+        }),
       );
 
       const rawText = interaction.output_text?.trim();
@@ -1909,7 +2056,7 @@ export function createApiApp(): express.Express {
   });
 
   app.post('/api/explain-document', extractDocumentLimiter, async (req: Request, res: Response) => {
-    const ai = getAiClient();
+    const ai = resolveAiClient();
     if (!ai) {
       res.status(503).json({
         error:
@@ -1980,11 +2127,32 @@ export function createApiApp(): express.Express {
       ].join('\n'),
     });
 
+    const hasPdf = inputBlocks.some((b) => b.type === 'document');
+    const hasImage = inputBlocks.some((b) => b.type === 'image');
+    const docFeature: FeatureKey = hasPdf || hasImage ? 'document_explanation' : 'bilingual_simplification';
+    const docModalities: InputModality[] = hasPdf
+      ? ['pdf', 'text']
+      : hasImage
+        ? ['image', 'text']
+        : ['text'];
+
     try {
       const {interaction} = await withTimeout(
-        createInteractionWithFallback(
-          ai,
-          {
+        executeRoutedInteraction(router, ai, {
+          feature: docFeature,
+          requiredInputModalities: docModalities,
+          dedupKey: computeDedupKey(docFeature, [
+            safeName,
+            typeof text === 'string' ? text : '',
+            typeof fileBase64 === 'string' ? fileBase64 : '',
+            isHindi ? 'hi' : 'en',
+          ]),
+          estimatedInputTokens: estimateApproxTokens(
+            [typeof text === 'string' ? text : safeName],
+            hasPdf ? 2 : hasImage ? 1 : 0,
+          ),
+          context: 'Document explainer',
+          params: {
             system_instruction:
               'You are ACCESSIFY Smart Document Explainer helping blind, low-vision, deaf, and cognitive accessibility users understand forms, bills, notices, prescriptions, and study sheets accurately. Never invent facts not in the document.',
             input: inputBlocks,
@@ -1995,8 +2163,7 @@ export function createApiApp(): express.Express {
             },
             generation_config: {thinking_level: 'low'},
           },
-          'Document explainer',
-        ),
+        }),
       );
 
       const rawText = interaction.output_text?.trim();
